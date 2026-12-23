@@ -1,0 +1,106 @@
+// 本文件负责解析模型返回的 tool_calls，并把 JSON 参数转换为 Go 结构体。
+// 这里只做参数解析和基础校验，不执行订单查询或退款；执行逻辑在 execute.go 中。
+package tool
+
+import (
+	"encoding/json"
+	"fmt"
+	"strings"
+)
+
+// QueryOrderParams 是 queryOrder 工具的参数结构。
+// 模型返回的 arguments 是 JSON 字符串，解析后会得到这个结构体。
+type QueryOrderParams struct {
+	OrderID string `json:"order_id"`
+}
+
+// ApplyRefundParams 是 applyRefund 工具的参数结构。
+type ApplyRefundParams struct {
+	OrderID string  `json:"order_id"`
+	Amount  float64 `json:"amount"`
+	Reason  string  `json:"reason"`
+}
+
+// ParsedToolCall 是 Day 4 的统一解析结果。
+// 它只负责把模型返回的工具调用指令变成 Go 数据，不执行本地工具。
+type ParsedToolCall struct {
+	ToolCallID  string
+	ToolName    string
+	RawArgs     string
+	QueryOrder  *QueryOrderParams
+	ApplyRefund *ApplyRefundParams
+}
+
+// ParseToolCall 解析模型返回的一次工具调用。
+//
+// 输入：
+//   - toolCallID：DeepSeek 返回的 tool_call id，Day 5 回传 Tool Result 时要使用
+//   - toolName：工具名，例如 queryOrder
+//   - argumentsJSON：模型生成的 JSON 字符串，例如 {"order_id":"S0123"}
+//
+// 输出：
+//   - ParsedToolCall：解析后的结构化参数
+//   - error：工具名未知、JSON 非法或参数校验失败时返回
+func ParseToolCall(toolCallID, toolName, argumentsJSON string) (ParsedToolCall, error) {
+	// 第一段：先保留工具调用 ID、工具名和原始 JSON 参数，便于调试和错误回传。
+	result := ParsedToolCall{
+		ToolCallID: toolCallID,
+		ToolName:   toolName,
+		RawArgs:    argumentsJSON,
+	}
+
+	// 第二段：按工具名选择对应的参数结构进行 JSON 解析和基础校验。
+	switch toolName {
+	case "queryOrder":
+		// queryOrder 只需要订单号。
+		var params QueryOrderParams
+		if err := json.Unmarshal([]byte(argumentsJSON), &params); err != nil {
+			return result, fmt.Errorf("解析 queryOrder 参数失败：%w", err)
+		}
+		if err := validateQueryOrderParams(params); err != nil {
+			return result, err
+		}
+		result.QueryOrder = &params
+		return result, nil
+
+	case "applyRefund":
+		// applyRefund 需要订单号、退款金额和退款原因。
+		var params ApplyRefundParams
+		if err := json.Unmarshal([]byte(argumentsJSON), &params); err != nil {
+			return result, fmt.Errorf("解析 applyRefund 参数失败：%w", err)
+		}
+		if err := validateApplyRefundParams(params); err != nil {
+			return result, err
+		}
+		result.ApplyRefund = &params
+		return result, nil
+
+	default:
+		// 模型返回了未定义工具时直接失败，避免执行层误调用。
+		return result, fmt.Errorf("未知工具：%s", toolName)
+	}
+}
+
+// validateQueryOrderParams 只做 Day 4 的基础参数校验。
+// 当前只要求订单号非空；订单是否存在由后续 Mock/真实订单服务检查。
+func validateQueryOrderParams(params QueryOrderParams) error {
+	if strings.TrimSpace(params.OrderID) == "" {
+		return fmt.Errorf("queryOrder 参数校验失败：order_id 不能为空")
+	}
+	return nil
+}
+
+// validateApplyRefundParams 只做 Day 4 的基础参数校验。
+// 这里不判断订单是否存在，也不执行退款；订单核验和退款执行属于 Day 5。
+func validateApplyRefundParams(params ApplyRefundParams) error {
+	if strings.TrimSpace(params.OrderID) == "" {
+		return fmt.Errorf("applyRefund 参数校验失败：order_id 不能为空")
+	}
+	if params.Amount <= 0 {
+		return fmt.Errorf("applyRefund 参数校验失败：amount 必须大于 0")
+	}
+	if strings.TrimSpace(params.Reason) == "" {
+		return fmt.Errorf("applyRefund 参数校验失败：reason 不能为空")
+	}
+	return nil
+}

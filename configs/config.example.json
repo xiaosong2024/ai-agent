@@ -1,0 +1,14 @@
+{
+  "deepseek": {
+    "api_key": "sk-your-deepseek-api-key",
+    "base_url": "https://api.deepseek.com",
+    "model": "deepseek-flash"
+  },
+  "embedding": {
+    "api_key": "your-embedding-api-key",
+    "base_url": "https://open.bigmodel.cn/api/paas/v4",
+    "model": "embedding-3",
+    "dimension": 1024,
+    "batch_size": 16
+  }
+}

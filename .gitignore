@@ -1,0 +1,4 @@
+configs/config.json
+
+# 第二周 RAG 本地切块与向量缓存
+knowledge/.cache/
