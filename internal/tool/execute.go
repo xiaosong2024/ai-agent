@@ -24,6 +24,7 @@ type ExecuteResult struct {
 // 这里把 panic 转成普通 error，由调用方包装成 role=tool 的错误结果回传给模型。
 func ExecuteSafe(parsed ParsedToolCall) (result ExecuteResult, err error) {
 	defer func() {
+		// 只有在程序调用出错的情况下，才会有err级别的错误
 		if recovered := recover(); recovered != nil {
 			err = fmt.Errorf("工具执行发生 panic：%v", recovered)
 		}
@@ -37,7 +38,7 @@ func ExecuteSafe(parsed ParsedToolCall) (result ExecuteResult, err error) {
 // 它只负责：
 // 1. 根据 ToolName 找到本地函数；
 // 2. 把 ParsedToolCall 中的参数传给对应函数；
-// 3. 把成功结果或错误信息序列化成 JSON 字符串。
+// 3. 把成功结果序列化成 JSON 字符串；执行失败时直接返回 error。
 //
 // 这里不负责调用大模型，也不负责维护 messages；那部分由 main 中的 Agent 循环处理。
 func Execute(parsed ParsedToolCall) (ExecuteResult, error) {
@@ -52,8 +53,8 @@ func Execute(parsed ParsedToolCall) (ExecuteResult, error) {
 		// 第二段：调用本地 Mock 查询函数；真实项目中这里会替换为订单服务或数据库查询。
 		order, err := QueryOrder(parsed.QueryOrder.OrderID)
 		if err != nil {
-			// 业务执行失败也包装成工具结果，方便模型看到错误并决定是否重试。
-			return newToolErrorResult(parsed, err)
+			// 工具执行失败直接返回 Go error，由 Agent 循环统一组装错误消息。
+			return ExecuteResult{}, err
 		}
 
 		// 第三段：执行成功后，将结果序列化成 JSON 字符串，作为 role=tool 消息内容回传给模型。
@@ -81,8 +82,8 @@ func Execute(parsed ParsedToolCall) (ExecuteResult, error) {
 			Reason:  parsed.ApplyRefund.Reason,
 		})
 		if err != nil {
-			// 退款业务失败时，把错误包装成模型可读的工具结果。
-			return newToolErrorResult(parsed, err)
+			// 退款业务失败直接返回 Go error，由 Agent 循环统一组装错误消息。
+			return ExecuteResult{}, err
 		}
 
 		// 第五段：序列化退款结果并返回给 Agent 循环。
@@ -111,31 +112,4 @@ func marshalToolResult(value any) (string, error) {
 		return "", fmt.Errorf("序列化工具结果失败：%w", err)
 	}
 	return string(bytes), nil
-}
-
-// newToolErrorResult 把工具执行错误包装成模型可读的 JSON。
-//
-// 即使本地工具执行失败，也建议把错误结果回传给模型，让模型决定是否换参数重试或向用户说明。
-// 只有“工具名未知、参数结构缺失、结果序列化失败”这类程序级错误才直接返回 Go error。
-func newToolErrorResult(parsed ParsedToolCall, err error) (ExecuteResult, error) {
-	errorPayload := struct {
-		OK      bool   `json:"ok"`
-		Tool    string `json:"tool"`
-		Message string `json:"message"`
-	}{
-		OK:      false,
-		Tool:    parsed.ToolName,
-		Message: err.Error(),
-	}
-
-	content, marshalErr := marshalToolResult(errorPayload)
-	if marshalErr != nil {
-		return ExecuteResult{}, marshalErr
-	}
-
-	return ExecuteResult{
-		ToolCallID: parsed.ToolCallID,
-		ToolName:   parsed.ToolName,
-		Content:    content,
-	}, nil
 }

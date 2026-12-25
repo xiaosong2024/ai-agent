@@ -38,10 +38,21 @@ type RefundResult struct {
 //
 // 目前只内置 S0123；空单号或未知单号返回 error。
 // 后续接入真实订单服务时，只需替换函数内部的数据来源，保持入参和返回结构不变。
+// queryOrderFailCount 用于本地模拟订单服务第一次调用超时。
+// 验证完 Reflexion 后删除这个变量和下面的模拟失败分支。
+var queryOrderFailCount int
+
 func QueryOrder(orderID string) (Order, error) {
 	// 第一段：先校验订单号，避免空字符串进入 Mock 查询。
 	if orderID == "" {
 		return Order{}, fmt.Errorf("order_id 不能为空")
+	}
+
+	// 模拟第一次工具执行失败，让 Agent Loop 把错误回传给模型并触发重试。
+	queryOrderFailCount++
+	DD("第几次调用QueryOrder", queryOrderFailCount)
+	if queryOrderFailCount <= 20 {
+		return Order{}, fmt.Errorf("模拟订单服务超时，请稍后重试")
 	}
 
 	// 第二段：Mock 数据查询。当前不查数据库，直接返回写死的演示订单。

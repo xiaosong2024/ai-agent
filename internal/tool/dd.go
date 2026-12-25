@@ -5,6 +5,7 @@ package tool
 import (
 	"encoding/json"
 	"fmt"
+	"reflect"
 )
 
 // DD 调试打印，类似 PHP / Laravel 的 dd：把任意变量打到终端。
@@ -22,27 +23,41 @@ func DD(values ...any) {
 	}
 
 	for i, v := range values {
-		if len(values) > 1 {
-			fmt.Printf("=== dd #%d ===\n", i+1)
-		}
+		fmt.Printf("=== dd #%d start===\n", i+1)
 		dumpValue(v)
+		fmt.Printf("=== dd #%d end===\n", i+1)
 	}
 }
 
-// dumpValue 打印单个值。
+// dumpValue 按类型打印单个值。
 //
-// nil 直接输出 null；其他值优先使用缩进 JSON，方便阅读结构体、切片和 map。
-// 如果值包含无法 JSON 序列化的内容，则使用 %#v 输出 Go 语法表示，保证调试信息不丢失。
+// 先显示 Go 类型，再根据类型选择打印方式：
+// nil 打印 none；error 打印错误文本；结构体、map、切片、数组等优先使用缩进 JSON；
+// 基础类型直接打印；无法 JSON 序列化时退回 %#v。
 func dumpValue(v any) {
 	if v == nil {
-		fmt.Println("null")
+		fmt.Println("type: <nil>")
+		fmt.Println("value: none")
 		return
 	}
 
-	bytes, err := json.MarshalIndent(v, "", "  ")
-	if err != nil {
-		fmt.Printf("%#v\n", v)
+	fmt.Printf("type: %s\n", reflect.TypeOf(v).String())
+
+	if err, ok := v.(error); ok {
+		fmt.Printf("value: %s\n", err.Error())
 		return
 	}
-	fmt.Println(string(bytes))
+
+	rv := reflect.ValueOf(v)
+	switch rv.Kind() {
+	case reflect.Struct, reflect.Map, reflect.Slice, reflect.Array, reflect.Pointer:
+		bytes, err := json.MarshalIndent(v, "", "  ")
+		if err != nil {
+			fmt.Printf("value: %#v\n", v)
+			return
+		}
+		fmt.Printf("value: %s\n", string(bytes))
+	default:
+		fmt.Printf("value: %#v\n", v)
+	}
 }

@@ -1,6 +1,6 @@
 // Package main 是程序入口。
-// 当前阶段：保留 Day 1 普通 API 请求、Day 2 本地 Mock 工具、Day 3 Tool Schema、Day 4 Tool Call 解析。
-// main 默认运行 Day 5 Agent 闭环；需要复盘旧阶段时，手动取消对应注释。
+// 当前阶段：默认进入 Agent 循环，先注入 RAG 知识上下文，再由模型决定是否调用工具。
+// 需要复盘旧阶段时，可在 main 中切换入口。
 package main
 
 import (
@@ -8,6 +8,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -18,17 +20,51 @@ import (
 )
 
 const (
+	// agentRAGTopK 是默认 Agent 闭环中注入的知识片段数量。
+	agentRAGTopK = 4
+
+	// agentRAGMaxChars 限制每个知识片段注入到 Prompt 中的最大字符数，
+	// 避免单个超长 chunk 挤占模型上下文。
+	agentRAGMaxChars = 1200
+)
+
+const (
 	// maxAgentRounds 限制 Agent 循环最多调用模型的轮数，避免模型持续返回 tool_calls 造成死循环。
-	maxAgentRounds = 5
+	maxAgentRounds = 10
+
+	// maxToolRetries 限制同一个工具调用失败后的修正次数。
+	// 第一次失败后允许模型根据错误信息重新生成参数，最多再重试两次。
+	maxToolRetries = 5
 
 	// agentTotalTimeout 限制整个 Agent 闭环的最长执行时间，包含多轮模型请求和本地工具执行。
 	agentTotalTimeout = 2 * time.Minute
 )
 
+// citationPattern 提取模型回答中的 [1]、[2] 等引用编号。
+var citationPattern = regexp.MustCompile(`\[(\d{1,3})\]`)
+
+// Citation 是返回给调用方的来源引用。
+//
+// 当前阶段只做“编号到检索结果”的映射，不校验引用内容是否真的支持回答。
+type Citation struct {
+	Index       int     `json:"index"`
+	ChunkID     string  `json:"chunk_id"`
+	SourceFile  string  `json:"source_file"`
+	SourceTitle string  `json:"source_title,omitempty"`
+	Section     string  `json:"section,omitempty"`
+	Score       float64 `json:"score"`
+}
+
+// AgentResult 是 Agent Loop 的最终结构化结果。
+type AgentResult struct {
+	Answer    string     `json:"answer"`
+	Citations []Citation `json:"citations"`
+}
+
 // main 是 cmd/agent 的程序入口。
 //
 // 命令路由：
-//   - 无参数：运行第一周 Agent 闭环演示；
+//   - 无参数：运行固定问题的最小 RAG 问答演示；
 //   - chunk：扫描 knowledge/ 并生成本地 chunks.json；
 //   - embed：读取 chunks.json，调用 Embedding API 并生成向量缓存；
 //   - check：读取并统计 chunks.json；
@@ -96,7 +132,7 @@ func main() {
 	// 	fmt.Println("Tool Schema 演示失败：", err)
 	// }
 
-	// Day 5 默认运行：模型返回 tool_calls → 本地执行工具 → 回传 tool 结果 → 再次请求模型。
+	// 默认进入 Agent 循环：先注入 RAG 知识上下文，再由模型决定是否调用工具。
 	if err := runAgentLoopDemo(); err != nil {
 		fmt.Println("Agent 闭环演示失败：", err)
 	}
@@ -106,7 +142,7 @@ func main() {
 // 这里只列出当前已经实现的命令，避免把尚未实现的 Embedding/RAG 命令写成可用功能。
 func printUsage() {
 	fmt.Println("用法：")
-	fmt.Println("  go run ./cmd/agent                 运行第一周 Agent 闭环演示")
+	fmt.Println("  go run ./cmd/agent                 运行带 RAG 上下文的 Agent 闭环")
 	fmt.Println("  go run ./cmd/agent chunk           扫描 knowledge/ 并生成本地 chunks.json")
 	fmt.Println("  go run ./cmd/agent embed           读取 chunks.json 并生成 chunks.embeddings.json")
 	fmt.Println("  go run ./cmd/agent check           读取并统计 knowledge/.cache/chunks.json")
@@ -575,7 +611,7 @@ func runAgentLoopDemo() error {
 		Model:   cfg.DeepSeek.Model,
 	})
 
-	userContent := "我想申请退款，订单号是 S0123，退款金额是 5 元，退款原因是商品有瑕疵。"
+	userContent := "帮我查询一下订单，订单号是S0123？另外我想知道，香辣鸡腿堡多少钱？"
 	messages := []llm.Message{
 		{
 			Role:    "user",
@@ -588,9 +624,28 @@ func runAgentLoopDemo() error {
 	ctx, cancel := context.WithTimeout(context.Background(), agentTotalTimeout)
 	defer cancel()
 
+	// 进入 Agent 循环前先检索知识库。RAG 只负责补充规则和背景，
+	// 后续模型仍可根据需要调用 queryOrder、applyRefund 等工具。
+	//在进入loop循环之前，就查询rag
+	ragMessage, ragResults, ragErr := buildAgentRAGContext(ctx, cfg, userContent)
+	if ragErr != nil {
+		fmt.Printf("RAG 检索未启用，降级为纯工具调用：%v\n", ragErr)
+	} else {
+		fmt.Println("========== RAG 知识检索 ==========")
+		fmt.Printf("命中 %d 条知识片段：\n", len(ragResults))
+		for i, result := range ragResults {
+			fmt.Printf("[%d] 相似度：%.6f，来源：%s，章节：%s\n", i+1, result.Score, result.SourceFile, result.Section)
+		}
+		messages = append([]llm.Message{ragMessage}, messages...)
+	}
+
+	// toolRetries 按工具名记录连续失败次数。
+	// 模型修正参数后会生成新的 tool_call_id 和 arguments，因此不能按原始参数指纹统计。
+	toolRetries := make(map[string]int)
+
 	// 每一轮都把完整对话历史和工具定义发给模型；最多执行 maxAgentRounds 轮，防止无限工具调用。
 	for round := 1; round <= maxAgentRounds; round++ {
-		fmt.Printf("\n========== Agent 第 %d 轮请求 ==========\n", round)
+		//fmt.Printf("\n========== Agent 第 %d 轮请求 ==========\n", round)
 
 		// 第一段：组装本轮请求。messages 包含用户问题、历史 assistant 消息和上一轮工具结果。
 		req := llm.ChatRequest{
@@ -599,9 +654,6 @@ func runAgentLoopDemo() error {
 		}
 
 		// 第二段：打印请求体，方便学习和排查模型实际收到的上下文。
-		fmt.Println("=== 请求内容 ===")
-		tool.DD(req)
-		fmt.Println("=== 请求内容 ===")
 
 		// 第三段：调用 DeepSeek Chat Completions。
 		resp, err := client.Chat(ctx, req)
@@ -610,18 +662,33 @@ func runAgentLoopDemo() error {
 		}
 
 		// 第四段：打印模型原始返回，观察文本、推理内容和 tool_calls。
-		fmt.Println("=== 模型返回 ===")
-		tool.DD(resp)
-		fmt.Println("=== 模型返回 ===")
+		fmt.Printf("\n========== Agent 第 %d 轮请求 ==========\n", round)
+		tool.DD(req, resp)
+		fmt.Printf("\n========== Agent 第 %d 轮请求 ==========\n", round)
 
 		// 第五段：没有工具调用时，说明模型已经给出最终回答，Agent 闭环结束。
 		if len(resp.ToolCalls) == 0 {
-			fmt.Println("\n=== 最终回答 ===")
-			if resp.Content == "" {
-				fmt.Println("（模型没有返回文本内容）")
-			} else {
-				fmt.Println(resp.Content)
+			answer := strings.TrimSpace(resp.Content)
+			if answer == "" {
+				answer = "（模型没有返回文本内容）"
 			}
+
+			// 提取引用的编号，
+			citations := buildCitations(answer, ragResults)
+			fmt.Println("\n=== 最终回答 ===")
+			fmt.Println(answer)
+			printCitations(citations)
+
+			result := AgentResult{
+				Answer:    answer,
+				Citations: citations,
+			}
+			resultJSON, marshalErr := json.MarshalIndent(result, "", "  ")
+			if marshalErr != nil {
+				return fmt.Errorf("序列化最终结果失败: %w", marshalErr)
+			}
+			fmt.Println("\n=== 结构化结果 ===")
+			fmt.Println(string(resultJSON))
 			return nil
 		}
 
@@ -640,12 +707,29 @@ func runAgentLoopDemo() error {
 			fmt.Printf("tool_call_id: %s\n", call.ID)
 			fmt.Printf("tool_name: %s\n", call.Function.Name)
 			fmt.Printf("arguments: %s\n", call.Function.Arguments)
-
 			// 7.1 先解析并校验模型生成的 JSON 参数；解析失败时把错误作为工具结果回传。
 			parsed, parseErr := tool.ParseToolCall(call.ID, call.Function.Name, call.Function.Arguments)
+			// 注意：这一步是解析工具调用参数，并不是实际的工具调用
 			if parseErr != nil {
 				fmt.Println("解析/校验失败：", parseErr)
+				// 在模型返回之后，执行工具调用，发现报错了，然后根据报错信息自动优化。
+				retryKey := call.Function.Name
+				if toolRetries[retryKey] >= maxToolRetries {
+					errorContent, marshalErr := marshalToolErrorMessage(call.ID, call.Function.Name, fmt.Errorf("工具参数连续失败，已达到最大重试次数 %d；请停止重试并转人工或提示稍后再试：%w", maxToolRetries, parseErr))
+					if marshalErr != nil {
+						return marshalErr
+					}
+					messages = append(messages, llm.Message{
+						Role:       "tool",
+						Name:       call.Function.Name,
+						ToolCallID: call.ID,
+						Content:    &errorContent,
+					})
+					continue
+				}
 
+				toolRetries[retryKey]++
+				fmt.Printf("Reflexion 重试记录：tool=%s attempt=%d error=%s\n", retryKey, toolRetries[retryKey], parseErr)
 				errorContent, marshalErr := marshalToolErrorMessage(call.ID, call.Function.Name, parseErr)
 				if marshalErr != nil {
 					return marshalErr
@@ -660,12 +744,31 @@ func runAgentLoopDemo() error {
 			}
 
 			// 7.2 参数合法后执行本地工具；ExecuteSafe 会把工具内部 panic 转成普通错误。
-			executeResult, execErr := tool.ExecuteSafe(parsed)
-			if execErr != nil {
+			executeResult, toolErr := tool.ExecuteSafe(parsed)
+			// 这是实际的工具调用。
+			if toolErr != nil {
 				// 工具执行失败，也要将失败结果回传给模型，让模型决定是否修正参数或向用户说明。
-				fmt.Println("工具执行失败：", execErr)
+				fmt.Println("工具执行失败：", toolErr)
 
-				errorContent, marshalErr := marshalToolErrorMessage(parsed.ToolCallID, parsed.ToolName, execErr)
+				retryKey := parsed.ToolName
+				if toolRetries[retryKey] >= maxToolRetries {
+					errorContent, marshalErr := marshalToolErrorMessage(parsed.ToolCallID, parsed.ToolName, fmt.Errorf("工具连续执行失败，已达到最大重试次数 %d；请停止重试并转人工或提示稍后再试：%w", maxToolRetries, toolErr))
+
+					if marshalErr != nil {
+						return marshalErr
+					}
+
+					messages = append(messages, llm.Message{
+						Role:       "tool",
+						Name:       parsed.ToolName,
+						ToolCallID: parsed.ToolCallID,
+						Content:    &errorContent,
+					})
+					continue
+				}
+				toolRetries[retryKey]++
+				fmt.Printf("Reflexion 重试记录：tool=%s attempt=%d error=%s\n", retryKey, toolRetries[retryKey], toolErr)
+				errorContent, marshalErr := marshalToolErrorMessage(parsed.ToolCallID, parsed.ToolName, toolErr)
 				if marshalErr != nil {
 					return marshalErr
 				}
@@ -677,6 +780,8 @@ func runAgentLoopDemo() error {
 				})
 				continue
 			} else {
+				// 成功后清除该工具的连续失败计数。
+				delete(toolRetries, parsed.ToolName)
 				// 7.3 执行成功后，把工具结果序列化为字符串并追加到 messages，供下一轮模型继续推理。
 				fmt.Println("工具执行结果：")
 				fmt.Println(executeResult.Content)
@@ -689,11 +794,150 @@ func runAgentLoopDemo() error {
 					Content:    &toolContent,
 				})
 			}
-
 		}
 	}
 
 	return fmt.Errorf("已达到最大 Agent 轮数 %d，仍未得到最终回答；请检查模型是否在反复调用同一工具，或工具结果是否缺少必要信息", maxAgentRounds)
+}
+
+// buildAgentRAGContext 检索与用户问题相关的知识库片段，并组装成 system 消息。
+//
+// RAG 只负责提供规则、流程和背景信息，不替代实时订单查询或退款工具。
+// 检索失败时由调用方降级为纯工具调用，不阻断 Agent 循环。
+func buildAgentRAGContext(ctx context.Context, cfg *config.Config, query string) (llm.Message, []config.SearchResult, error) {
+	if cfg == nil {
+		return llm.Message{}, nil, fmt.Errorf("配置为空")
+	}
+	if strings.TrimSpace(cfg.Embedding.APIKey) == "" ||
+		strings.TrimSpace(cfg.Embedding.BaseURL) == "" ||
+		strings.TrimSpace(cfg.Embedding.Model) == "" {
+		return llm.Message{}, nil, fmt.Errorf("embedding 配置不完整")
+	}
+
+	embedder := llm.NewEmbeddingClient(llm.EmbeddingOptions{
+		APIKey:    cfg.Embedding.APIKey,
+		BaseURL:   cfg.Embedding.BaseURL,
+		Model:     cfg.Embedding.Model,
+		Dimension: cfg.Embedding.Dimension,
+		BatchSize: cfg.Embedding.BatchSize,
+		Timeout:   60 * time.Second,
+	})
+
+	retriever, err := config.NewRetriever(config.DefaultChunkOutPath, config.DefaultEmbeddingOutPath, embedder)
+	if err != nil {
+		return llm.Message{}, nil, err
+	}
+
+	results, err := retriever.Search(ctx, query, agentRAGTopK)
+	if err != nil {
+		return llm.Message{}, nil, err
+	}
+	if len(results) == 0 {
+		return llm.Message{}, nil, fmt.Errorf("没有命中可用知识片段")
+	}
+
+	var builder strings.Builder
+	builder.WriteString("你是肯德基门店客服助手。以下是从本地知识库检索到的参考内容。\n")
+	builder.WriteString("使用规则：\n")
+	builder.WriteString("1. 知识库只提供规则、流程和背景信息，不能替代订单查询、退款申请等工具结果。\n")
+	builder.WriteString("2. 涉及订单状态、退款金额、退款单号等实时业务数据时，必须以工具返回结果为准。\n")
+	builder.WriteString("3. 如果知识库与工具结果冲突，不要自行编造；应说明冲突点，并优先使用工具返回的实时数据。\n")
+	builder.WriteString("4. 不要输出 chunk_id、向量相似度或原始 JSON，除非用户明确要求调试信息。\n")
+	builder.WriteString("5. 回答中使用知识库事实时，必须在对应事实句末尾标注编号，例如 [1]、[2]。\n")
+	builder.WriteString("6. 只能使用当前提供的编号；不要编造不存在的引用编号。\n")
+	builder.WriteString("7. 如果知识库没有足够信息，直接说明无法确认，不要猜测。\n\n")
+	builder.WriteString("知识库片段：\n")
+
+	for i, result := range results {
+		builder.WriteString(fmt.Sprintf("\n[%d]\n", i+1))
+		if result.SourceTitle != "" {
+			builder.WriteString(fmt.Sprintf("标题：%s\n", result.SourceTitle))
+		}
+		if result.Section != "" {
+			builder.WriteString(fmt.Sprintf("章节：%s\n", result.Section))
+		}
+		if result.StoreID != "" {
+			builder.WriteString(fmt.Sprintf("门店：%s\n", result.StoreID))
+		}
+		builder.WriteString(fmt.Sprintf("来源：%s\n", result.SourceFile))
+		builder.WriteString("正文：\n")
+		builder.WriteString(truncateRAGText(result.Content, agentRAGMaxChars))
+	}
+
+	content := builder.String()
+	return llm.Message{
+		Role:    "system",
+		Content: &content,
+	}, results, nil
+}
+
+// truncateRAGText 按 rune 截断知识片段，避免按字节截断导致中文乱码。
+func truncateRAGText(text string, maxRunes int) string {
+	text = strings.TrimSpace(text)
+	runes := []rune(text)
+	if len(runes) <= maxRunes {
+		return text
+	}
+	return string(runes[:maxRunes]) + "\n……（内容过长，已截断）"
+}
+
+// buildCitations 从最终回答中提取引用编号，并映射回本次检索结果。
+//
+// 当前阶段只过滤不存在的编号并去重，不校验引用内容是否与原文一致。
+// 没有检索结果时返回空切片，避免把模型幻觉出的编号当成有效来源。
+func buildCitations(answer string, results []config.SearchResult) []Citation {
+	if len(results) == 0 || strings.TrimSpace(answer) == "" {
+		return []Citation{}
+	}
+
+	// 这里设定引用时 [1] [2] [3] 这样的格式
+	matches := citationPattern.FindAllStringSubmatch(answer, -1)
+	seen := make(map[int]struct{}, len(matches))
+	citations := make([]Citation, 0, len(matches))
+
+	for _, match := range matches {
+		index, err := strconv.Atoi(match[1])
+		if err != nil || index < 1 || index > len(results) {
+			continue
+		}
+		if _, exists := seen[index]; exists {
+			continue
+		}
+		seen[index] = struct{}{}
+
+		result := results[index-1]
+		citations = append(citations, Citation{
+			Index:       index,
+			ChunkID:     result.ChunkID,
+			SourceFile:  result.SourceFile,
+			SourceTitle: result.SourceTitle,
+			Section:     result.Section,
+			Score:       result.Score,
+		})
+	}
+
+	sort.SliceStable(citations, func(i, j int) bool {
+		return citations[i].Index < citations[j].Index
+	})
+	return citations
+}
+
+// printCitations 在终端展示模型实际引用的文档和章节。
+func printCitations(citations []Citation) {
+	if len(citations) == 0 {
+		fmt.Println("\n=== 参考来源 ===")
+		fmt.Println("（模型未返回有效引用编号）")
+		return
+	}
+
+	fmt.Println("\n=== 参考来源 ===")
+	for _, citation := range citations {
+		section := citation.Section
+		if section == "" {
+			section = "未提供章节"
+		}
+		fmt.Printf("[%d] %s｜%s\n", citation.Index, citation.SourceFile, section)
+	}
 }
 
 // marshalToolErrorMessage 把解析或执行错误包装成模型可读的 tool 消息内容。

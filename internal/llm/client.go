@@ -118,11 +118,6 @@ func (c *Client) Chat(ctx context.Context, req ChatRequest) (*ChatResponse, erro
 	})
 
 	// 学习阶段保留请求体打印，方便观察模型实际收到的 messages 和 tools。
-	tool.DD(chatRequest{
-		Model:    c.model,
-		Messages: req.Messages,
-		Tools:    req.Tools,
-	})
 	if err != nil {
 		return nil, fmt.Errorf("序列化请求失败: %w", err)
 	}
