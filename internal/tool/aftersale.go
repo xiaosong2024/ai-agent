@@ -3,8 +3,12 @@
 package tool
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"strings"
+	"time"
 )
 
 // Order 表示一次查询返回的订单及售后状态。
@@ -38,9 +42,16 @@ type RefundResult struct {
 //
 // 目前只内置 S0123；空单号或未知单号返回 error。
 // 后续接入真实订单服务时，只需替换函数内部的数据来源，保持入参和返回结构不变。
-// queryOrderFailCount 用于本地模拟订单服务第一次调用超时。
-// 验证完 Reflexion 后删除这个变量和下面的模拟失败分支。
+// queryOrderFailCount 用于本地模拟订单服务超时。
+// 默认关闭，避免单元测试和退款确认链路被固定失败次数影响；
+// 需要复现 Reflexion 时，可在测试或调试入口中调用 SetQueryOrderFailureCount。
 var queryOrderFailCount int
+
+// SetQueryOrderFailureCount 设置接下来多少次 QueryOrder 调用模拟超时。
+func SetQueryOrderFailureCount(count int) {
+	// 该函数只用于测试或本地演示，设置接下来多少次订单查询模拟超时。
+	queryOrderFailCount = count
+}
 
 func QueryOrder(orderID string) (Order, error) {
 	// 第一段：先校验订单号，避免空字符串进入 Mock 查询。
@@ -48,10 +59,10 @@ func QueryOrder(orderID string) (Order, error) {
 		return Order{}, fmt.Errorf("order_id 不能为空")
 	}
 
-	// 模拟第一次工具执行失败，让 Agent Loop 把错误回传给模型并触发重试。
-	queryOrderFailCount++
-	DD("第几次调用QueryOrder", queryOrderFailCount)
-	if queryOrderFailCount <= 20 {
+	// 模拟订单服务超时，让 Agent Loop 把错误回传给模型并触发重试。
+	if queryOrderFailCount > 0 {
+		queryOrderFailCount--
+		DD("模拟 QueryOrder 超时，剩余失败次数", queryOrderFailCount)
 		return Order{}, fmt.Errorf("模拟订单服务超时，请稍后重试")
 	}
 
@@ -72,25 +83,101 @@ func QueryOrder(orderID string) (Order, error) {
 	return Order{}, fmt.Errorf("未找到订单：%s", orderID)
 }
 
-// ApplyRefund 提交 Mock 退款申请。
+// CreateRefundApplication 校验订单并创建待确认退款申请。
 //
-// 只做参数校验并返回「已受理」，不会调用支付渠道、也不会改订单状态。
-// 真实实现中这里必须增加权限校验、幂等控制、订单状态检查和退款渠道调用。
-func ApplyRefund(req RefundRequest) (RefundResult, error) {
-	// 第一段：校验退款请求的三个必填字段，避免无效退款进入 Mock 流程。
-	if req.OrderID == "" {
-		return RefundResult{}, fmt.Errorf("order_id 不能为空")
+// 它不会执行退款，只负责生成固化参数和申请 ID。真正的退款必须等用户确认后，
+// 由 ConfirmAndExecuteRefund 使用申请中的参数执行。
+func CreateRefundApplication(req RefundRequest) (RefundApplication, error) {
+	// 先校验申请参数，避免无效请求进入订单查询和退款流程。
+	if strings.TrimSpace(req.OrderID) == "" {
+		return RefundApplication{}, fmt.Errorf("order_id 不能为空")
 	}
 	if req.Amount <= 0 {
-		return RefundResult{}, fmt.Errorf("退款金额必须大于 0")
+		return RefundApplication{}, fmt.Errorf("退款金额必须大于 0")
 	}
-	if req.Reason == "" {
-		return RefundResult{}, fmt.Errorf("退款原因不能为空")
+	if strings.TrimSpace(req.Reason) == "" {
+		return RefundApplication{}, fmt.Errorf("退款原因不能为空")
+	}
+
+	// 查询订单，确认订单存在且当前允许售后。
+	order, err := QueryOrder(req.OrderID)
+	if err != nil {
+		return RefundApplication{}, err
+	}
+	if !order.Refundable {
+		return RefundApplication{}, fmt.Errorf("订单 %s 当前不可退款：%s", req.OrderID, order.AfterSale)
+	}
+
+	// 允许极小浮点误差，但退款金额不能超过订单金额。
+	if req.Amount > order.Amount+0.001 {
+		return RefundApplication{}, fmt.Errorf("退款金额 %.2f 超过订单金额 %.2f", req.Amount, order.Amount)
+	}
+
+	// 生成申请 ID 和申请级幂等键。
+	now := time.Now()
+	applicationID, err := newApplicationID()
+	if err != nil {
+		return RefundApplication{}, fmt.Errorf("生成退款申请 ID 失败：%w", err)
+	}
+	// 第一版使用申请级幂等键。真实退款渠道还应使用订单号、金额和业务单号
+	// 做渠道侧幂等，避免同一笔退款在网络超时后重复扣款。
+	idempotencyKey := "idem-" + strings.ToLower(applicationID)
+
+	// 返回等待确认的申请，不直接执行退款。
+	return RefundApplication{
+		ApplicationID:  applicationID,
+		IdempotencyKey: idempotencyKey,
+		Request:        req,
+		Status:         PendingStatusWaiting,
+		CreatedAt:      now,
+		ExpiresAt:      now.Add(DefaultConfirmationTTL),
+		Message:        "退款申请已创建，等待用户明确确认",
+	}, nil
+}
+
+// ConfirmAndExecuteRefund 使用已确认申请中的固化参数执行 Mock 退款。
+//
+// 调用方必须先完成 RefundStore.ConfirmApplication 和幂等判断。本函数不接收模型新一轮生成的
+// 订单号、金额或原因，避免确认前后参数被替换。
+func ConfirmAndExecuteRefund(app RefundApplication) (RefundResult, error) {
+	// 只有已确认的申请才能进入执行阶段。
+	if app.Status != PendingStatusConfirmed {
+		return RefundResult{}, fmt.Errorf("退款申请尚未确认，当前状态：%s", app.Status)
+	}
+
+	// 执行前再次检查有效期，防止用户在过期后仍触发退款。
+	if app.ExpiresAt.Before(time.Now()) {
+		return RefundResult{}, ErrPendingExpired
+	}
+
+	// 从申请中读取固化参数，不使用模型新一轮生成的参数。
+	req := app.Request
+	if strings.TrimSpace(req.OrderID) == "" {
+		return RefundResult{}, fmt.Errorf("申请中的 order_id 为空")
+	}
+	if req.Amount <= 0 {
+		return RefundResult{}, fmt.Errorf("申请中的退款金额无效")
+	}
+	if strings.TrimSpace(req.Reason) == "" {
+		return RefundResult{}, fmt.Errorf("申请中的退款原因为空")
+	}
+
+	// 第一段：再次查询订单，防止用户确认期间订单状态发生变化。
+	order, err := QueryOrder(req.OrderID)
+	if err != nil {
+		return RefundResult{}, err
+	}
+	if !order.Refundable {
+		return RefundResult{}, fmt.Errorf("订单 %s 当前已不可退款：%s", req.OrderID, order.AfterSale)
+	}
+	if req.Amount > order.Amount+0.001 {
+		return RefundResult{}, fmt.Errorf("退款金额 %.2f 超过当前订单金额 %.2f", req.Amount, order.Amount)
 	}
 
 	// 第二段：返回 Mock 受理结果。这里只表示申请已受理，不代表真实退款到账。
+	refundID := "RF" + strings.ToUpper(hex.EncodeToString([]byte(app.ApplicationID))[:12])
 	return RefundResult{
-		RefundID: "RF20261217001",
+		RefundID: refundID,
 		OrderID:  req.OrderID,
 		Amount:   req.Amount,
 		Status:   "已受理",
@@ -98,9 +185,34 @@ func ApplyRefund(req RefundRequest) (RefundResult, error) {
 	}, nil
 }
 
+// ApplyRefund 保留旧接口，供早期 Mock 演示使用。
+//
+// 新的 Agent 闭环不应直接调用它；退款必须经过创建申请、用户确认和幂等执行。
+func ApplyRefund(req RefundRequest) (RefundResult, error) {
+	// 旧接口只用于早期演示：先创建申请，再直接标记为已确认并执行。
+	// 新 Agent 闭环不应绕过用户确认，应使用 create、confirm、execute 分离的流程。
+	app, err := CreateRefundApplication(req)
+	if err != nil {
+		return RefundResult{}, err
+	}
+	app.Status = PendingStatusConfirmed
+	return ConfirmAndExecuteRefund(app)
+}
+
+// newApplicationID 生成随机申请 ID。
+func newApplicationID() (string, error) {
+	// 生成 8 字节随机数，再编码成十六进制字符串，作为退款申请 ID。
+	b := make([]byte, 8)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return "RA" + strings.ToUpper(hex.EncodeToString(b)), nil
+}
+
 // PrintJSON 把任意值格式化成缩进 JSON 打到标准输出，方便在终端查看。
 // 序列化失败时只打印错误，不让调试函数影响主流程。
 func PrintJSON(data any) {
+	// 调试输出使用缩进 JSON；序列化失败时只打印错误，不影响主流程。
 	bytes, err := json.MarshalIndent(data, "", "  ")
 	if err != nil {
 		fmt.Printf("JSON 序列化失败：%v\n", err)

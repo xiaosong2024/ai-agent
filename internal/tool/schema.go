@@ -31,7 +31,7 @@ type Property struct {
 }
 
 // Definitions 返回当前售后 Agent 暴露给模型的工具清单。
-// 今天只负责让模型认识工具；真正执行仍由 Go 代码完成。
+// 这里只负责让模型认识工具和参数；真正执行、权限校验和状态迁移仍由 Go 代码完成。
 func Definitions() []Tool {
 	return []Tool{
 		{
@@ -55,7 +55,7 @@ func Definitions() []Tool {
 			Type: "function",
 			Function: FunctionSpec{
 				Name:        "applyRefund",
-				Description: "为指定订单提交退款申请。退款属于有副作用操作，必须确认用户已明确授权，并提供订单号、退款金额和退款原因。",
+				Description: "创建退款待确认申请。该工具不会直接执行退款；创建成功后必须向用户展示订单号、金额和原因，等待用户明确确认。等待确认期间不要重复调用本工具。",
 				Parameters: ParameterSchema{
 					Type: "object",
 					Properties: map[string]Property{
@@ -65,7 +65,7 @@ func Definitions() []Tool {
 						},
 						"amount": {
 							Type:        "number",
-							Description: "退款金额，单位为人民币元，必须大于 0。",
+							Description: "退款金额，单位为人民币元，必须大于 0，且不能超过订单金额。",
 						},
 						"reason": {
 							Type:        "string",
@@ -73,6 +73,40 @@ func Definitions() []Tool {
 						},
 					},
 					Required: []string{"order_id", "amount", "reason"},
+				},
+			},
+		},
+		{
+			Type: "function",
+			Function: FunctionSpec{
+				Name:        "confirmRefund",
+				Description: "用户已经通过明确的确认动作同意当前退款申请后，执行退款。普通自然语言中的模糊表达、犹豫或询问不能触发本工具；结构化按钮动作必须携带 application_id。",
+				Parameters: ParameterSchema{
+					Type: "object",
+					Properties: map[string]Property{
+						"application_id": {
+							Type:        "string",
+							Description: "退款申请 ID，来自创建申请时返回的 application_id；结构化确认动作必须携带。",
+						},
+					},
+					Required: []string{"application_id"},
+				},
+			},
+		},
+		{
+			Type: "function",
+			Function: FunctionSpec{
+				Name:        "cancelRefund",
+				Description: "用户通过明确的取消动作取消当前退款申请时调用。取消后不能再执行该申请；结构化按钮动作必须携带 application_id。",
+				Parameters: ParameterSchema{
+					Type: "object",
+					Properties: map[string]Property{
+						"application_id": {
+							Type:        "string",
+							Description: "退款申请 ID，来自创建申请时返回的 application_id；结构化取消动作必须携带。",
+						},
+					},
+					Required: []string{"application_id"},
 				},
 			},
 		},
