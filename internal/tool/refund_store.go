@@ -1,4 +1,4 @@
-// 本文件定义退款申请的持久化仓储。
+// 本文件定义退款申请的 JSON 持久化仓储。
 //
 // 当前学习阶段使用本地 JSON 文件保存退款申请，便于直接查看和重启后恢复。
 // 真实业务中可以把 RefundStore 的实现替换成 MySQL、PostgreSQL 或 Redis，
@@ -16,68 +16,6 @@ import (
 	"sync"
 	"time"
 )
-
-// DefaultRefundStorePath 是本地 JSON 存储文件的默认位置。
-//
-// 数据目录放在项目根目录下的 data 中，和代码、知识库文件分开。
-const DefaultRefundStorePath = "data/refund_applications.json"
-
-// DefaultConfirmationTTL 是待确认退款申请的默认有效期。
-const DefaultConfirmationTTL = 10 * time.Minute
-
-// PendingStatusWaiting 表示等待用户确认。
-const PendingStatusWaiting = "waiting_confirmation"
-
-// PendingStatusConfirmed 表示用户已经确认，等待执行。
-const PendingStatusConfirmed = "confirmed"
-
-// PendingStatusExecuted 表示退款已经执行成功。
-const PendingStatusExecuted = "executed"
-
-// PendingStatusCancelled 表示用户取消了申请。
-const PendingStatusCancelled = "cancelled"
-
-// PendingStatusExpired 表示申请超过有效期。
-const PendingStatusExpired = "expired"
-
-// ErrRefundStoreNil 表示退款申请仓储对象为空。
-var ErrRefundStoreNil = errors.New("退款申请仓储为空")
-
-// ErrRefundApplicationNotFound 表示按申请 ID 没有找到退款申请。
-var ErrRefundApplicationNotFound = errors.New("未找到退款申请")
-
-// ErrPendingExists 表示同一订单已经存在未结束的退款申请。
-var ErrPendingExists = errors.New("已存在待确认退款申请")
-
-// ErrAlreadyExecuted 表示申请已经执行完成。
-var ErrAlreadyExecuted = errors.New("退款申请已经执行完成")
-
-// ErrAlreadyCancelled 表示申请已经取消。
-var ErrAlreadyCancelled = errors.New("退款申请已经取消")
-
-// ErrPendingExpired 表示申请已经过期。
-var ErrPendingExpired = errors.New("退款申请已过期")
-
-// ErrMissingApplicationID 表示按钮动作没有携带退款申请 ID。
-var ErrMissingApplicationID = errors.New("动作缺少 application_id")
-
-// RefundApplication 是一条退款申请的完整持久化记录。
-//
-// 它既保存用户确认前的业务参数，也保存状态迁移、退款渠道结果和时间戳。
-// 后续数据库表可以直接对应这些字段。
-type RefundApplication struct {
-	ApplicationID  string        `json:"application_id"`
-	IdempotencyKey string        `json:"idempotency_key"`
-	Request        RefundRequest `json:"request"`
-	Status         string        `json:"status"`
-	CreatedAt      time.Time     `json:"created_at"`
-	ExpiresAt      time.Time     `json:"expires_at"`
-	ConfirmedAt    *time.Time    `json:"confirmed_at,omitempty"`
-	CancelledAt    *time.Time    `json:"cancelled_at,omitempty"`
-	ExecutedAt     *time.Time    `json:"executed_at,omitempty"`
-	RefundID       string        `json:"refund_id,omitempty"`
-	Message        string        `json:"message,omitempty"`
-}
 
 // refundStoreFile 是 JSON 文件的顶层结构。
 //
@@ -126,20 +64,8 @@ func (s *RefundStore) CreateApplication(app RefundApplication, now time.Time) er
 	}
 
 	// 先校验申请必填字段，避免不完整数据落盘。
-	if strings.TrimSpace(app.ApplicationID) == "" {
-		return errors.New("application_id 不能为空")
-	}
-	if strings.TrimSpace(app.IdempotencyKey) == "" {
-		return errors.New("idempotency_key 不能为空")
-	}
-	if strings.TrimSpace(app.Request.OrderID) == "" {
-		return errors.New("order_id 不能为空")
-	}
-	if app.Request.Amount <= 0 {
-		return errors.New("amount 必须大于 0")
-	}
-	if strings.TrimSpace(app.Request.Reason) == "" {
-		return errors.New("reason 不能为空")
+	if err := validateApplication(app); err != nil {
+		return err
 	}
 
 	// 写操作加锁，防止并发请求同时创建申请。
@@ -483,6 +409,27 @@ func (s *RefundStore) saveLocked(data refundStoreFile) error {
 		return fmt.Errorf("替换退款申请文件失败：%w", err)
 	}
 
+	return nil
+}
+
+// validateApplication 校验创建申请所需的基础字段。
+func validateApplication(app RefundApplication) error {
+	// 申请 ID 和幂等键用于后续查询、确认、取消和防重复执行。
+	if strings.TrimSpace(app.ApplicationID) == "" {
+		return errors.New("application_id 不能为空")
+	}
+	if strings.TrimSpace(app.IdempotencyKey) == "" {
+		return errors.New("idempotency_key 不能为空")
+	}
+	if strings.TrimSpace(app.Request.OrderID) == "" {
+		return errors.New("order_id 不能为空")
+	}
+	if app.Request.Amount <= 0 {
+		return errors.New("amount 必须大于 0")
+	}
+	if strings.TrimSpace(app.Request.Reason) == "" {
+		return errors.New("reason 不能为空")
+	}
 	return nil
 }
 

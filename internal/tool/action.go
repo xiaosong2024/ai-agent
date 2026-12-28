@@ -91,6 +91,7 @@ func HandleUserAction(input UserInput, store *RefundStore) (ActionResult, error)
 
 	// 第七步：构造 assistant 工具调用消息。
 	// 这条消息必须和后续 role=tool 消息成对出现，否则模型协议不完整。
+	// 首先追加 【需要执行什么工具的消息体】（下文再加上该工具的执行结果）
 	assistantMessage := llmMessageLike{
 		Role: "assistant",
 		ToolCalls: []ToolCallLike{
@@ -104,10 +105,11 @@ func HandleUserAction(input UserInput, store *RefundStore) (ActionResult, error)
 	}
 
 	// 第八步：解析参数。解析失败时仍然返回 tool 错误消息，让模型知道动作没有执行成功。
-	parsed, parseErr := ParseToolCall(callID, toolName, string(arguments))
+	parsed, parseErr := ParseToolCall(callID, toolName, string(arguments)) // 会解析成一个结构体，包含：工具名，参数
 	if parseErr != nil {
 		// 把解析错误序列化成模型可读的 tool 结果。
-		errorContent, marshalErr := MarshalToolErrorMessage(callID, toolName, parseErr)
+		// 工具执行错误的 message 结构体
+		errorContent, marshalErr := MarshalToolErrorMessage(callID, toolName, parseErr) // 把工具参数解析错误，构造成模型message
 		if marshalErr != nil {
 			return ActionResult{}, marshalErr
 		}
@@ -115,6 +117,7 @@ func HandleUserAction(input UserInput, store *RefundStore) (ActionResult, error)
 		// 注意：这里返回 nil error，因为动作已经被处理，错误会通过 tool 消息回传给模型。
 		return ActionResult{
 			AssistantMessage: assistantMessage,
+			// 工具执行结果：消息解析失败了！
 			ToolMessage: llmMessageLike{
 				Role:       "tool",
 				Name:       toolName,
@@ -132,7 +135,7 @@ func HandleUserAction(input UserInput, store *RefundStore) (ActionResult, error)
 		if marshalErr != nil {
 			return ActionResult{}, marshalErr
 		}
-		return ActionResult{
+		return ActionResult{ // 工具执行失败的模型消息
 			AssistantMessage: assistantMessage,
 			ToolMessage: llmMessageLike{
 				Role:       "tool",
@@ -144,7 +147,7 @@ func HandleUserAction(input UserInput, store *RefundStore) (ActionResult, error)
 	}
 
 	// 第十步：成功时返回工具结果，上层把 assistant/tool 两条消息追加到历史后继续请求模型。
-	return ActionResult{
+	return ActionResult{ // 工具执行成功的模型消息
 		AssistantMessage: assistantMessage,
 		ToolMessage: llmMessageLike{
 			Role:       "tool",

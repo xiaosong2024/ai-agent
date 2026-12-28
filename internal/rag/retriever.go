@@ -5,7 +5,7 @@
 //   - 在内存中建立 chunk_id 索引；
 //   - 对用户问题生成查询向量；
 //   - 用余弦相似度排序并返回 Top-K 原始 chunk。
-package config
+package rag
 
 import (
 	"context"

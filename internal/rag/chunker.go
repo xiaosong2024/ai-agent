@@ -1,4 +1,4 @@
-// Package config 负责项目运行配置，以及第二周 RAG 第一阶段的本地 Markdown 切块。
+// Package rag 负责知识库切块、元数据生成和本地缓存。
 //
 // 切块器只做本地、确定性的文本处理：
 //  1. 扫描 knowledge/ 下的 Markdown 文件；
@@ -7,7 +7,7 @@
 //  4. 生成 chunk 元数据、内容哈希，并写入 knowledge/.cache/chunks.json。
 //
 // 这一阶段不调用 Embedding API，也不生成向量；向量缓存会在后续 embed 命令中扩展。
-package config
+package rag
 
 import (
 	"crypto/sha256"

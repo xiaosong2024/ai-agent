@@ -1,6 +1,6 @@
 // 本文件负责读取和过滤本地切块结果。
 // 它不调用 Embedding API，也不做向量检索；向量检索会在后续 RAG 模块中扩展。
-package config
+package rag
 
 import (
 	"encoding/json"

@@ -17,6 +17,7 @@ import (
 
 	"ai-agent/internal/config"
 	"ai-agent/internal/llm"
+	"ai-agent/internal/rag"
 	"ai-agent/internal/tool"
 )
 
@@ -157,11 +158,11 @@ func printUsage() {
 // 后续 embedding 生成会在独立 embed 命令中读取 chunks.json，再写回向量缓存。
 func runChunkCommand(args []string) error {
 	// 第一段：初始化切块参数。默认值来自 config 包，命令行参数只覆盖用户显式传入的项。
-	opts := config.ChunkOptions{
-		KnowledgeDir: config.DefaultKnowledgeDir,
-		OutputPath:   config.DefaultChunkOutPath,
-		ChunkSize:    config.DefaultChunkSize,
-		Overlap:      config.DefaultChunkOverlap,
+	opts := rag.ChunkOptions{
+		KnowledgeDir: rag.DefaultKnowledgeDir,
+		OutputPath:   rag.DefaultChunkOutPath,
+		ChunkSize:    rag.DefaultChunkSize,
+		Overlap:      rag.DefaultChunkOverlap,
 	}
 
 	// 第二段：解析 chunk 子命令参数。每个 flag 后面必须跟一个值；当前参数较少，因此手写解析，便于学习。
@@ -211,7 +212,7 @@ func runChunkCommand(args []string) error {
 	}
 
 	// 第三段：调用配置包中的切块器完成文件扫描、文本切分、元数据生成和 JSON 落盘。
-	summary, err := config.BuildChunks(opts)
+	summary, err := rag.BuildChunks(opts)
 	if err != nil {
 		return err
 	}
@@ -235,8 +236,8 @@ func runChunkCommand(args []string) error {
 // 而不是每次启动都重新调用 Embedding API。
 func runEmbedChunks(args []string) error {
 	// 第一段：设置默认输入、输出和配置路径。默认值与 chunk 阶段保持一致，命令行参数可临时覆盖。
-	chunkPath := config.DefaultChunkOutPath
-	outputPath := config.DefaultEmbeddingOutPath
+	chunkPath := rag.DefaultChunkOutPath
+	outputPath := rag.DefaultEmbeddingOutPath
 	configPath := config.DefaultPath
 
 	// 第二段：解析 embed 子命令参数，允许临时指定 chunks.json、向量缓存和配置文件。
@@ -281,7 +282,7 @@ func runEmbedChunks(args []string) error {
 	}
 
 	// 第四段：读取本地切块文件。没有 chunks.json 时应先执行 chunk，而不是直接调用 Embedding。
-	chunkFile, err := config.LoadChunks(chunkPath)
+	chunkFile, err := rag.LoadChunks(chunkPath)
 	if err != nil {
 		return err
 	}
@@ -326,7 +327,7 @@ func runEmbedChunks(args []string) error {
 	}
 
 	// 第九段：把 chunk 元数据和向量按顺序组装成缓存记录，再原子写入 JSON 文件。
-	records, err := config.BuildEmbeddingRecords(
+	records, err := rag.BuildEmbeddingRecords(
 		chunkFile.Chunks,
 		vectors,
 		cfg.Embedding.Model,
@@ -335,7 +336,7 @@ func runEmbedChunks(args []string) error {
 	if err != nil {
 		return err
 	}
-	if err := config.WriteEmbeddingFile(outputPath, cfg.Embedding.Model, cfg.Embedding.Dimension, records); err != nil {
+	if err := rag.WriteEmbeddingFile(outputPath, cfg.Embedding.Model, cfg.Embedding.Dimension, records); err != nil {
 		return err
 	}
 
@@ -349,7 +350,7 @@ func runEmbedChunks(args []string) error {
 // runCheckCommand 只读取 chunks.json，不调用 Embedding API。
 func runCheckCommand(args []string) error {
 	// 第一段：设置默认读取路径和门店过滤条件；-in 可临时检查其他 chunks.json。
-	path := config.DefaultChunkOutPath
+	path := rag.DefaultChunkOutPath
 	storeID := ""
 
 	// 第二段：解析 check 子命令参数。
@@ -377,13 +378,13 @@ func runCheckCommand(args []string) error {
 	}
 
 	// 第三段：只加载本地 JSON，不调用模型或 Embedding API。
-	file, err := config.LoadChunks(path)
+	file, err := rag.LoadChunks(path)
 	if err != nil {
 		return err
 	}
 
 	// 第四段：先按门店过滤，再统计过滤后的 chunk，方便检查门店隔离是否生效。
-	chunks := config.FilterChunksByStore(file.Chunks, storeID)
+	chunks := rag.FilterChunksByStore(file.Chunks, storeID)
 	fmt.Println("========== 本地切块文件 ==========")
 	fmt.Printf("文件：%s\n", path)
 	fmt.Printf("文件内 chunk 总数：%d\n", file.TotalChunks)
@@ -420,10 +421,10 @@ func runCheckCommand(args []string) error {
 // 不调用 DeepSeek Chat，方便单独验证相似度和 chunk 回查是否正确。
 func runSearchCommand(args []string) error {
 	// 第一段：设置默认缓存路径、配置路径和 Top-K 数量；命令行参数可临时覆盖。
-	chunkPath := config.DefaultChunkOutPath
-	embeddingPath := config.DefaultEmbeddingOutPath
+	chunkPath := rag.DefaultChunkOutPath
+	embeddingPath := rag.DefaultEmbeddingOutPath
 	configPath := config.DefaultPath
-	topK := config.DefaultTopK
+	topK := rag.DefaultTopK
 
 	// 第二段：解析 search 子命令参数。问题本身作为位置参数传入，例如 search "配送费怎么收？"。
 	queryParts := make([]string, 0, 1)
@@ -488,7 +489,7 @@ func runSearchCommand(args []string) error {
 		BatchSize: cfg.Embedding.BatchSize,
 		Timeout:   60 * time.Second,
 	})
-	retriever, err := config.NewRetriever(chunkPath, embeddingPath, embedder)
+	retriever, err := rag.NewRetriever(chunkPath, embeddingPath, embedder)
 	if err != nil {
 		return err
 	}
@@ -617,10 +618,10 @@ func runInteractiveAgent() error {
 
 	// 对话历史放在外层，保证多轮上下文不会在每轮结束后丢失。
 	messages := []llm.Message{}
-	tools := tool.Definitions()
+	tools := tool.Definitions() // 工具定义
 
 	// 命令行输入扫描器。Windows 终端输入中文时使用默认编码，bufio 按行读取即可。
-	scanner := bufio.NewScanner(os.Stdin)
+	scanner := bufio.NewScanner(os.Stdin) // 创建一个**标准输入读取器**
 	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 
 	fmt.Println("========== 售后 Agent 命令行模式 ==========")
@@ -633,7 +634,7 @@ func runInteractiveAgent() error {
 	// 外层常驻循环：等待下一条用户输入。
 	for {
 		fmt.Print("\n用户：")
-		if !scanner.Scan() {
+		if !scanner.Scan() { // 读取内容
 			// 输入流结束，例如 Ctrl+Z 或终端关闭，正常退出。
 			fmt.Println("\n输入已结束，程序退出。")
 			return nil
@@ -654,7 +655,7 @@ func runInteractiveAgent() error {
 		// 每一轮使用独立超时，避免某一条请求长期挂起后整个 CLI 卡死。
 		ctx, cancel := context.WithTimeout(context.Background(), agentTotalTimeout)
 
-		// 先判断是否为结构化动作命令。
+		// 先判断是否为结构化动作命令。 /xx 开头的回复，识别为结构化动作，
 		// /confirm 和 /cancel 模拟前端按钮，不经过模型意图识别和关键词判断。
 		actionInput, isAction, actionErr := parseCLIPlayerAction(rawInput)
 		if actionErr != nil {
@@ -665,6 +666,7 @@ func runInteractiveAgent() error {
 
 		if isAction {
 			// 结构化动作直接进入程序校验和工具执行链路。
+			// 程序根据用户的结构化输入，执行动作，并将结果传给模型，然后让模型给出返回
 			updatedMessages, turnErr := runActionTurn(ctx, client, messages, tools, refundStore, actionInput)
 			cancel()
 			messages = updatedMessages
@@ -778,99 +780,122 @@ func runTextTurn(
 			Messages: requestMessages,
 			Tools:    tools,
 		}
-
 		// 调用模型。
 		resp, err := client.Chat(ctx, req)
 		if err != nil {
 			return messages, err
 		}
-
-		fmt.Printf("\n========== Agent 第 %d 轮请求 ==========\n", round)
+		fmt.Printf("\n========== Agent 第 %d 轮请求开始 ==========\n", round)
 		tool.DD(req, resp)
-		fmt.Printf("\n========== Agent 第 %d 轮请求 ==========\n", round)
-
+		fmt.Printf("\n========== Agent 第 %d 轮请求结束 ==========\n", round)
 		// 没有工具调用时，模型已经给出当前轮最终回答。
 		// 这里只结束当前轮，不退出外层 CLI。
 		if len(resp.ToolCalls) == 0 {
-			answer := strings.TrimSpace(resp.Content)
-			if answer == "" {
-				answer = "（模型没有返回文本内容）"
-			}
-
-			// 把最终回答追加到历史，供下一轮对话使用。
-			messages = append(messages, llm.Message{
-				Role:    "assistant",
-				Content: &answer,
-			})
-
-			citations := buildCitations(answer, ragResults)
-			fmt.Println("\n=== 最终回答 ===")
-			fmt.Println(answer)
-			printCitations(citations)
-
-			// 输出结构化结果，方便后续 HTTP 接口或前端直接消费。
-			result := AgentResult{Answer: answer, Citations: citations}
-			resultJSON, marshalErr := json.MarshalIndent(result, "", "  ")
-			if marshalErr != nil {
-				return messages, fmt.Errorf("序列化最终结果失败: %w", marshalErr)
-			}
-			fmt.Println("\n=== 结构化结果 ===")
-			fmt.Println(string(resultJSON))
-			return messages, nil
+			return handleFinalAnswer(messages, resp.Content, ragResults)
 		}
-
-		// 先把 assistant 的 tool_calls 消息加入历史。
-		// 后续 tool 消息必须通过 tool_call_id 与它配对。
-		messages = append(messages, llm.Message{
-			Role:      "assistant",
-			ToolCalls: resp.ToolCalls,
-			Reasoning: resp.Reasoning,
-		})
-
-		// 逐个执行模型返回的工具调用。
-		for i, call := range resp.ToolCalls {
-			fmt.Printf("\n--- 执行工具调用 %d ---\n", i+1)
-			fmt.Printf("tool_call_id: %s\n", call.ID)
-			fmt.Printf("tool_name: %s\n", call.Function.Name)
-			fmt.Printf("arguments: %s\n", call.Function.Arguments)
-
-			// 先解析模型生成的参数；解析失败时把错误作为 tool 消息回传。
-			parsed, parseErr := tool.ParseToolCall(call.ID, call.Function.Name, call.Function.Arguments)
-			if parseErr != nil {
-				fmt.Println("解析/校验失败：", parseErr)
-				if err := appendToolErrorOrRetry(ctx, &messages, toolRetries, call.ID, call.Function.Name, parseErr); err != nil {
-					return messages, err
-				}
-				continue
-			}
-
-			// 执行本地工具；ExecuteSafe 会把 panic 转成普通错误。
-			executeResult, toolErr := tool.ExecuteSafe(parsed, refundStore)
-			if toolErr != nil {
-				fmt.Println("工具执行失败：", toolErr)
-				if err := appendToolErrorOrRetry(ctx, &messages, toolRetries, parsed.ToolCallID, parsed.ToolName, toolErr); err != nil {
-					return messages, err
-				}
-				continue
-			}
-
-			// 成功后清除该工具的连续失败计数。
-			delete(toolRetries, parsed.ToolName)
-			fmt.Println("工具执行结果：")
-			fmt.Println(executeResult.Content)
-
-			// 把工具结果追加到历史，下一轮模型可以继续推理。
-			toolContent := executeResult.Content
-			messages = append(messages, llm.Message{
-				Role:       "tool",
-				Name:       executeResult.ToolName,
-				ToolCallID: executeResult.ToolCallID,
-				Content:    &toolContent,
-			})
+		// 有工具调用时，执行工具并把结果写回历史。
+		messages, err = executeModelToolCalls(ctx, messages, resp, refundStore, toolRetries)
+		if err != nil {
+			return messages, err
 		}
 	}
-
 	return messages, fmt.Errorf("已达到最大 Agent 轮数 %d，仍未得到最终回答；请检查模型是否在反复调用同一工具，或工具结果是否缺少必要信息", maxAgentRounds)
+}
+
+// handleFinalAnswer 处理模型返回的最终文本回答。
+// 它负责清洗回答、写入历史、生成引用、打印结果并输出结构化 JSON。
+func handleFinalAnswer(
+	messages []llm.Message,
+	content string,
+	ragResults []rag.SearchResult,
+) ([]llm.Message, error) {
+	answer := strings.TrimSpace(content)
+	if answer == "" {
+		answer = "（模型没有返回文本内容）"
+	}
+
+	// 把最终回答追加到历史，供下一轮对话使用。
+	messages = append(messages, llm.Message{
+		Role:    "assistant",
+		Content: &answer,
+	})
+
+	citations := buildCitations(answer, ragResults)
+	fmt.Println("\n=== 最终回答 ===")
+	fmt.Println(answer)
+	printCitations(citations)
+
+	// 输出结构化结果，方便后续 HTTP 接口或前端直接消费。
+	result := AgentResult{Answer: answer, Citations: citations}
+	resultJSON, marshalErr := json.MarshalIndent(result, "", "  ")
+	if marshalErr != nil {
+		return messages, fmt.Errorf("序列化最终结果失败: %w", marshalErr)
+	}
+	fmt.Println("\n=== 结构化结果 ===")
+	fmt.Println(string(resultJSON))
+	return messages, nil
+}
+
+// executeModelToolCalls 执行模型本轮返回的全部工具调用。
+// 它负责写入 assistant.tool_calls，并为每个调用追加成功或失败的 tool 消息。
+func executeModelToolCalls(
+	ctx context.Context,
+	messages []llm.Message,
+	resp *llm.ChatResponse,
+	refundStore *tool.RefundStore,
+	toolRetries map[string]int,
+) ([]llm.Message, error) {
+	// 先把 assistant 的 tool_calls 消息加入历史。
+	// 后续 tool 消息必须通过 tool_call_id 与它配对。
+	messages = append(messages, llm.Message{
+		Role:      "assistant",
+		ToolCalls: resp.ToolCalls,
+		Reasoning: resp.Reasoning,
+	})
+
+	// 逐个执行模型返回的工具调用。
+	for i, call := range resp.ToolCalls {
+		fmt.Printf("\n--- 执行工具调用 %d ---\n", i+1)
+		fmt.Printf("tool_call_id: %s\n", call.ID)
+		fmt.Printf("tool_name: %s\n", call.Function.Name)
+		fmt.Printf("arguments: %s\n", call.Function.Arguments)
+
+		// 先解析模型生成的参数；解析失败时把错误作为 tool 消息回传。
+		parsed, parseErr := tool.ParseToolCall(call.ID, call.Function.Name, call.Function.Arguments)
+		if parseErr != nil {
+			fmt.Println("解析/校验失败：", parseErr)
+			if err := appendToolErrorOrRetry(ctx, &messages, toolRetries, call.ID, call.Function.Name, parseErr); err != nil {
+				return messages, err
+			}
+			continue
+		}
+
+		// 执行本地工具；ExecuteSafe 会把 panic 转成普通错误。
+		executeResult, toolErr := tool.ExecuteSafe(parsed, refundStore)
+		if toolErr != nil {
+			fmt.Println("工具执行失败：", toolErr)
+			if err := appendToolErrorOrRetry(ctx, &messages, toolRetries, parsed.ToolCallID, parsed.ToolName, toolErr); err != nil {
+				return messages, err
+			}
+			continue
+		}
+
+		// 成功后清除该工具的连续失败计数。
+		delete(toolRetries, parsed.ToolName)
+		fmt.Println("工具执行结果：")
+		fmt.Println(executeResult.Content)
+
+		// 把工具结果追加到历史，下一轮模型可以继续推理。
+		toolContent := executeResult.Content
+		messages = append(messages, llm.Message{
+			Role:       "tool",
+			Name:       executeResult.ToolName,
+			ToolCallID: executeResult.ToolCallID,
+			Content:    &toolContent,
+		})
+	}
+
+	return messages, nil
 }
 
 // runActionTurn 处理按钮、卡片或命令行模拟的结构化动作。
@@ -894,12 +919,12 @@ func runActionTurn(
 		return messages, nil
 	}
 
+	// 这里拼接一个模型返回的工具调用和工具执行结果，是**模拟了一次标准的工具调用协议**。
 	// 把动作处理器生成的 assistant tool_call 消息转换为 LLM 协议消息。
 	messages = append(messages, llm.Message{
 		Role:      actionResult.AssistantMessage.Role,
 		ToolCalls: convertToolCalls(actionResult.AssistantMessage.ToolCalls),
 	})
-
 	// 把工具执行结果追加到历史。
 	toolContent := actionResult.ToolMessage.Content
 	messages = append(messages, llm.Message{
@@ -1004,7 +1029,7 @@ func convertToolCalls(items []tool.ToolCallLike) []llm.ToolCall {
 //
 // RAG 只负责提供规则、流程和背景信息，不替代实时订单查询或退款工具。
 // 检索失败时由调用方降级为纯工具调用，不阻断 Agent 循环。
-func buildAgentRAGContext(ctx context.Context, cfg *config.Config, query string) (llm.Message, []config.SearchResult, error) {
+func buildAgentRAGContext(ctx context.Context, cfg *config.Config, query string) (llm.Message, []rag.SearchResult, error) {
 	// 配置为空时无法创建 Embedding 客户端。
 	if cfg == nil {
 		return llm.Message{}, nil, fmt.Errorf("配置为空")
@@ -1028,7 +1053,7 @@ func buildAgentRAGContext(ctx context.Context, cfg *config.Config, query string)
 	})
 
 	// 加载切块文件和向量缓存，构造检索器。
-	retriever, err := config.NewRetriever(config.DefaultChunkOutPath, config.DefaultEmbeddingOutPath, embedder)
+	retriever, err := rag.NewRetriever(rag.DefaultChunkOutPath, rag.DefaultEmbeddingOutPath, embedder)
 	if err != nil {
 		return llm.Message{}, nil, err
 	}
@@ -1099,7 +1124,7 @@ func truncateRAGText(text string, maxRunes int) string {
 //
 // 当前阶段只过滤不存在的编号并去重，不校验引用内容是否与原文一致。
 // 没有检索结果时返回空切片，避免把模型幻觉出的编号当成有效来源。
-func buildCitations(answer string, results []config.SearchResult) []Citation {
+func buildCitations(answer string, results []rag.SearchResult) []Citation {
 	// 没有检索结果或最终回答为空时，不生成引用。
 	if len(results) == 0 || strings.TrimSpace(answer) == "" {
 		return []Citation{}

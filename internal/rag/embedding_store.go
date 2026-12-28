@@ -1,10 +1,10 @@
-// Package config 中的 embedding_store.go 负责把 chunk 向量缓存到本地 JSON 文件。
+// Package rag 中的 embedding_store.go 负责把 chunk 向量缓存到本地 JSON 文件。
 //
 // 第一版不使用第三方向量数据库：
 //   - embed 命令读取 chunks.json，调用 Embedding API，然后写 chunks.embeddings.json；
 //   - 主服务启动时只读取 chunks.embeddings.json 到内存；
 //   - 检索时用用户问题向量和缓存向量做余弦相似度计算。
-package config
+package rag
 
 import (
 	"encoding/json"
