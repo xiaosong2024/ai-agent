@@ -11,14 +11,32 @@
 ai-agent/
 ├── cmd/
 │   └── agent/
-│       └── main.go              # 程序入口；当前临时调用 Mock 工具
+│       └── main.go              # 程序入口：CLI 交互 + Agent 循环 + RAG 检索
 ├── internal/
+│   ├── agent/
+│   │   ├── input.go             # 用户输入：文本消息与结构化动作
+│   │   └── action.go            # 确认/取消退款等结构化动作处理
 │   ├── config/
 │   │   └── config.go            # 读取 configs/config.json
+│   ├── db/
+│   │   ├── model.go             # 退款申请数据结构与状态常量
+│   │   ├── json_store.go        # 通用 JSON 文件存储
+│   │   └── refund_repository.go # 退款申请读写
 │   ├── llm/
-│   │   └── client.go            # DeepSeek Chat Completions 最小客户端
-│   └── tool/
-│       └── aftersale.go         # 订单查询、退款受理 Mock 工具
+│   │   ├── client.go            # DeepSeek Chat Completions 客户端
+│   │   └── embedding.go         # Embedding 客户端
+│   ├── rag/                     # 切块、向量缓存与检索
+│   ├── service/
+│   │   ├── order.go             # 订单查询
+│   │   └── refund.go            # 退款状态机：申请、确认、执行、取消、过期
+│   ├── tool/
+│   │   ├── tool.go              # 工具接口、定义与结果序列化
+│   │   ├── registry.go          # 工具注册表与统一执行
+│   │   └── tools/               # 具体工具实现
+│   │       ├── order.go         # queryOrder
+│   │       ├── refund.go        # applyRefund / confirmRefund / cancelRefund
+│   │       └── tools_test.go    # 工具流程测试
+│   └── utils/                   # 调试输出与退出辅助
 ├── configs/
 │   ├── config.example.json      # 配置模板，可提交
 │   └── config.json              # 本地真实配置，已被 .gitignore 忽略
@@ -29,33 +47,38 @@ ai-agent/
 
 ## 当前实现
 
-### 1. 本地 Mock 工具
+### 1. 工具分层
 
-`internal/tool/aftersale.go` 提供两个工具函数：
+工具相关代码按职责拆成三层，依赖方向为 `cmd → agent/tool/tools → service → db`：
 
-- `QueryOrder(orderID string) (Order, error)`
-  - 根据订单号查询 Mock 订单和售后状态。
-  - 当前支持订单号：`S0123`。
-  - 返回字段包括订单号、状态、商品、金额、售后状态、是否可退款、退款原因。
+- `internal/tool`
+  - 定义 `Tool` 接口、`FunctionSpec` 等模型侧 Schema 结构。
+  - `Registry` 负责注册工具、按名称查找、统一执行，并把 panic 转换成普通错误。
+  - `ParseArguments` 负责把模型返回的 JSON 参数解析成具体类型。
 
-- `ApplyRefund(req RefundRequest) (RefundResult, error)`
-  - 接收订单号、退款金额和退款原因。
-  - 做基础非空和金额校验。
-  - 只模拟退款受理，不连接真实数据库，也不真实打款。
+- `internal/tool/tools`
+  - `queryOrder`：按订单号查询订单和售后状态。
+  - `applyRefund`：创建待确认退款申请，不直接退款。
+  - `confirmRefund`：用户明确确认后执行退款。
+  - `cancelRefund`：取消待确认的退款申请。
 
-- `PrintJSON(data any)`
-  - 使用 `encoding/json` 把结构体格式化为缩进 JSON，方便终端查看。
+- `internal/service`
+  - `OrderService`：订单查询，当前为本地 Mock 实现。
+  - `RefundService`：退款状态机，负责重复申请拦截、过期判断、确认、执行、取消和失败恢复。
+
+- `internal/db`
+  - `JSONStore`：通用 JSON 文件读写，带锁和临时文件原子替换。
+  - `RefundRepository`：只做数据读写，不含业务规则。
 
 ### 2. 程序入口
 
-`cmd/agent/main.go` 当前默认调用 `queryOrder()`：
+`cmd/agent/main.go` 默认进入常驻命令行交互：
 
-1. 查询 `S0123` 订单。
-2. 打印订单 JSON。
-3. 调用 `ApplyRefund` 提交一笔 Mock 退款申请。
-4. 打印退款受理结果 JSON。
-
-原来的 DeepSeek 对话入口 `run()` 已保留，但当前没有在 `main()` 中启用。
+1. 启动时创建 `OrderService`、`RefundService` 和工具注册表。
+2. 每轮先按需检索 RAG 知识片段，作为临时 system 消息注入。
+3. 请求模型；没有 tool_calls 就是最终回答，有 tool_calls 就交给注册表执行。
+4. 工具结果回写历史，进入下一轮，最多 `maxAgentRounds` 轮。
+5. `/confirm <id>`、`/cancel <id>` 走结构化动作链路，不经过模型意图识别。
 
 ### 3. DeepSeek 客户端
 
@@ -65,7 +88,7 @@ ai-agent/
 POST https://api.deepseek.com/chat/completions
 ```
 
-当前 `Chat` 方法只发送 `model` 和 `messages`，还没有携带 `tools` 字段。Day 3 会在这里增加 Tool Schema 请求结构。
+`Chat` 方法会携带 `tools` 字段，工具定义由 `tool.Registry.Definitions()` 生成。
 
 ## 环境要求
 

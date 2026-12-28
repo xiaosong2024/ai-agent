@@ -15,10 +15,15 @@ import (
 	"strings"
 	"time"
 
+	"ai-agent/internal/agent"
 	"ai-agent/internal/config"
+	"ai-agent/internal/db"
 	"ai-agent/internal/llm"
 	"ai-agent/internal/rag"
+	"ai-agent/internal/service"
 	"ai-agent/internal/tool"
+	"ai-agent/internal/tool/tools"
+	"ai-agent/internal/utils"
 )
 
 const (
@@ -573,15 +578,17 @@ func runDay1ChatDemo() error {
 // 这里只调用 Mock 实现，不连接真实订单库，也不执行真实退款。
 // 它不经过大模型，适合先验证 QueryOrder 和 ApplyRefund 本身是否可用。
 func runMockToolsDemo() error {
-	order, err := tool.QueryOrder("S0123")
+	orderSvc := service.NewOrderService()
+	order, err := orderSvc.GetByID("S0123")
 	if err != nil {
 		return err
 	}
 
 	fmt.Println("查询订单结果：")
-	tool.PrintJSON(order)
+	utils.PrintJSON(order)
 
-	refundResult, err := tool.ApplyRefund(tool.RefundRequest{
+	refundSvc := service.NewRefundService(db.NewDefaultRefundRepository(), orderSvc)
+	app, err := refundSvc.CreateApplication(service.RefundRequest{
 		OrderID: "S0123",
 		Amount:  399.00,
 		Reason:  "商品质量问题",
@@ -590,8 +597,13 @@ func runMockToolsDemo() error {
 		return err
 	}
 
+	refundResult, err := refundSvc.ConfirmAndExecute(app.ApplicationID)
+	if err != nil {
+		return err
+	}
+
 	fmt.Println("\n退款受理结果：")
-	tool.PrintJSON(refundResult)
+	utils.PrintJSON(refundResult)
 
 	return nil
 }
@@ -612,13 +624,22 @@ func runInteractiveAgent() error {
 		Model:   cfg.DeepSeek.Model,
 	})
 
-	// 退款申请持久化到本地 JSON 文件。
-	// 后续接入真实服务时，可以把 RefundStore 替换为数据库实现，Agent Loop 不需要改。
-	refundStore := tool.NewDefaultRefundStore()
+	// 业务服务：订单查询与退款流程，退款申请落本地 JSON 文件。
+	orderSvc := service.NewOrderService()
+	refundSvc := service.NewRefundService(db.NewDefaultRefundRepository(), orderSvc)
+
+	// 工具注册表：所有可被模型调用的工具都在 tools 包里统一装配。
+	registry, err := tools.NewDefaultRegistry(orderSvc, refundSvc)
+	if err != nil {
+		return err
+	}
+
+	// 结构化按钮动作处理器，负责确认/取消退款。
+	actionHandler := agent.NewActionHandler(refundSvc)
 
 	// 对话历史放在外层，保证多轮上下文不会在每轮结束后丢失。
 	messages := []llm.Message{}
-	tools := tool.Definitions() // 工具定义
+	toolDefs := registry.Definitions() // 工具定义
 
 	// 命令行输入扫描器。Windows 终端输入中文时使用默认编码，bufio 按行读取即可。
 	scanner := bufio.NewScanner(os.Stdin) // 创建一个**标准输入读取器**
@@ -667,7 +688,7 @@ func runInteractiveAgent() error {
 		if isAction {
 			// 结构化动作直接进入程序校验和工具执行链路。
 			// 程序根据用户的结构化输入，执行动作，并将结果传给模型，然后让模型给出返回
-			updatedMessages, turnErr := runActionTurn(ctx, client, messages, tools, refundStore, actionInput)
+			updatedMessages, turnErr := runActionTurn(ctx, client, messages, toolDefs, actionHandler, actionInput)
 			cancel()
 			messages = updatedMessages
 			if turnErr != nil {
@@ -677,7 +698,7 @@ func runInteractiveAgent() error {
 		}
 
 		// 普通文本进入模型链路。RAG 只在当前轮检索，避免把旧知识无限重复注入。
-		updatedMessages, turnErr := runTextTurn(ctx, client, cfg, messages, tools, refundStore, rawInput)
+		updatedMessages, turnErr := runTextTurn(ctx, client, cfg, messages, toolDefs, registry, rawInput)
 		cancel()
 		messages = updatedMessages
 		if turnErr != nil {
@@ -693,18 +714,18 @@ func runInteractiveAgent() error {
 //	/confirm RA-XXXX
 //	/cancel RA-XXXX
 //
-// 它只负责把命令转换成 tool.UserInput；申请 ID 是否存在、是否过期、是否已执行，
-// 仍由 RefundStore 和工具执行器校验。
-func parseCLIPlayerAction(raw string) (tool.UserInput, bool, error) {
+// 它只负责把命令转换成 agent.UserInput；申请 ID 是否存在、是否过期、是否已执行，
+// 仍由退款服务和动作处理器校验。
+func parseCLIPlayerAction(raw string) (agent.UserInput, bool, error) {
 	// 非斜杠命令都按普通文本处理。
 	if !strings.HasPrefix(raw, "/") {
-		return tool.UserInput{}, false, nil
+		return agent.UserInput{}, false, nil
 	}
 
 	// 按空白拆分命令和申请 ID。
 	parts := strings.Fields(raw)
 	if len(parts) == 0 {
-		return tool.UserInput{}, false, nil
+		return agent.UserInput{}, false, nil
 	}
 
 	command := strings.ToLower(parts[0])
@@ -712,24 +733,18 @@ func parseCLIPlayerAction(raw string) (tool.UserInput, bool, error) {
 	case "/confirm", "/cancel":
 		// 按钮动作必须携带申请 ID，不能根据当前对话猜测。
 		if len(parts) < 2 || strings.TrimSpace(parts[1]) == "" {
-			return tool.UserInput{}, true, fmt.Errorf("%s 后需要填写 application_id，例如：%s RA-123456", command, command)
+			return agent.UserInput{}, true, fmt.Errorf("%s 后需要填写 application_id，例如：%s RA-123456", command, command)
 		}
 
-		// 命令行当前没有真实用户 ID，先用固定 CLI 用户标识；
-		// 后续 HTTP 服务应从登录态或请求上下文传入真实用户 ID。
-		action := tool.ActionConfirmRefund
+		action := agent.ActionConfirmRefund
 		if command == "/cancel" {
-			action = tool.ActionCancelRefund
+			action = agent.ActionCancelRefund
 		}
-
-		// EventID 用于模拟前端事件幂等。真实服务应由前端或服务端生成唯一事件 ID。
-		eventID := fmt.Sprintf("cli-%d", time.Now().UnixNano())
-		input := tool.NewActionInput("cli-user", parts[1], action, eventID)
-		return input, true, nil
+		return agent.NewActionInput(action, parts[1], nil), true, nil
 
 	default:
 		// 未知斜杠命令不直接报错退出，交给模型判断是否为用户输入。
-		return tool.UserInput{}, false, nil
+		return agent.UserInput{}, false, nil
 	}
 }
 
@@ -742,8 +757,8 @@ func runTextTurn(
 	client *llm.Client,
 	cfg *config.Config,
 	messages []llm.Message,
-	tools []tool.Tool,
-	refundStore *tool.RefundStore,
+	toolDefs []tool.Definition,
+	registry *tool.Registry,
 	userContent string,
 ) ([]llm.Message, error) {
 	// 普通文本先追加到历史，模型才能看到完整上下文。
@@ -778,7 +793,7 @@ func runTextTurn(
 		}
 		req := llm.ChatRequest{
 			Messages: requestMessages,
-			Tools:    tools,
+			Tools:    toolDefs,
 		}
 		// 调用模型。
 		resp, err := client.Chat(ctx, req)
@@ -786,7 +801,7 @@ func runTextTurn(
 			return messages, err
 		}
 		fmt.Printf("\n========== Agent 第 %d 轮请求开始 ==========\n", round)
-		tool.DD(req, resp)
+		utils.DD(req, resp)
 		fmt.Printf("\n========== Agent 第 %d 轮请求结束 ==========\n", round)
 		// 没有工具调用时，模型已经给出当前轮最终回答。
 		// 这里只结束当前轮，不退出外层 CLI。
@@ -794,7 +809,7 @@ func runTextTurn(
 			return handleFinalAnswer(messages, resp.Content, ragResults)
 		}
 		// 有工具调用时，执行工具并把结果写回历史。
-		messages, err = executeModelToolCalls(ctx, messages, resp, refundStore, toolRetries)
+		messages, err = executeModelToolCalls(ctx, messages, resp, registry, toolRetries)
 		if err != nil {
 			return messages, err
 		}
@@ -842,7 +857,7 @@ func executeModelToolCalls(
 	ctx context.Context,
 	messages []llm.Message,
 	resp *llm.ChatResponse,
-	refundStore *tool.RefundStore,
+	registry *tool.Registry,
 	toolRetries map[string]int,
 ) ([]llm.Message, error) {
 	// 先把 assistant 的 tool_calls 消息加入历史。
@@ -860,28 +875,22 @@ func executeModelToolCalls(
 		fmt.Printf("tool_name: %s\n", call.Function.Name)
 		fmt.Printf("arguments: %s\n", call.Function.Arguments)
 
-		// 先解析模型生成的参数；解析失败时把错误作为 tool 消息回传。
-		parsed, parseErr := tool.ParseToolCall(call.ID, call.Function.Name, call.Function.Arguments)
-		if parseErr != nil {
-			fmt.Println("解析/校验失败：", parseErr)
-			if err := appendToolErrorOrRetry(ctx, &messages, toolRetries, call.ID, call.Function.Name, parseErr); err != nil {
-				return messages, err
-			}
-			continue
-		}
-
-		// 执行本地工具；ExecuteSafe 会把 panic 转成普通错误。
-		executeResult, toolErr := tool.ExecuteSafe(parsed, refundStore)
+		// 注册表统一负责查找工具、执行和序列化结果，并把 panic 转成错误。
+		executeResult, toolErr := registry.Execute(ctx, tool.ToolCall{
+			ID:        call.ID,
+			Name:      call.Function.Name,
+			Arguments: json.RawMessage(call.Function.Arguments),
+		})
 		if toolErr != nil {
 			fmt.Println("工具执行失败：", toolErr)
-			if err := appendToolErrorOrRetry(ctx, &messages, toolRetries, parsed.ToolCallID, parsed.ToolName, toolErr); err != nil {
+			if err := appendToolErrorOrRetry(ctx, &messages, toolRetries, call.ID, call.Function.Name, toolErr); err != nil {
 				return messages, err
 			}
 			continue
 		}
 
 		// 成功后清除该工具的连续失败计数。
-		delete(toolRetries, parsed.ToolName)
+		delete(toolRetries, call.Function.Name)
 		fmt.Println("工具执行结果：")
 		fmt.Println(executeResult.Content)
 
@@ -906,36 +915,56 @@ func runActionTurn(
 	ctx context.Context,
 	client *llm.Client,
 	messages []llm.Message,
-	tools []tool.Tool,
-	refundStore *tool.RefundStore,
-	input tool.UserInput,
+	toolDefs []tool.Definition,
+	handler *agent.ActionHandler,
+	input agent.UserInput,
 ) ([]llm.Message, error) {
-	// 调用结构化动作处理器。
-	actionResult, err := tool.HandleUserAction(input, refundStore)
+	// 结构化动作先由程序校验和执行，不经过模型意图识别。
+	actionResult, err := handler.Handle(ctx, input)
 	if err != nil {
-		// 协议校验失败时没有生成 assistant.tool_call，因此不能伪造 tool 消息。
-		// 这里只提示用户修正动作，不把错误写入模型历史。
+		// 协议校验失败时没有真实工具调用，不能伪造 tool 消息，只提示用户修正。
 		fmt.Println("动作校验失败：", err)
 		return messages, nil
 	}
 
-	// 这里拼接一个模型返回的工具调用和工具执行结果，是**模拟了一次标准的工具调用协议**。
-	// 把动作处理器生成的 assistant tool_call 消息转换为 LLM 协议消息。
+	// 把这次程序触发的动作补成一条标准工具调用消息，便于模型理解上下文。
+	toolName := "confirmRefund"
+	if input.Action == agent.ActionCancelRefund {
+		toolName = "cancelRefund"
+	}
+	callID := fmt.Sprintf("action-%s-%d", toolName, time.Now().UnixNano())
+	argumentsJSON, err := json.Marshal(map[string]string{"application_id": input.ApplicationID})
+	if err != nil {
+		return messages, fmt.Errorf("序列化动作参数失败：%w", err)
+	}
+
 	messages = append(messages, llm.Message{
-		Role:      actionResult.AssistantMessage.Role,
-		ToolCalls: convertToolCalls(actionResult.AssistantMessage.ToolCalls),
+		Role: "assistant",
+		ToolCalls: []llm.ToolCall{{
+			ID:   callID,
+			Type: "function",
+			Function: llm.ToolCallFunction{
+				Name:      toolName,
+				Arguments: string(argumentsJSON),
+			},
+		}},
 	})
-	// 把工具执行结果追加到历史。
-	toolContent := actionResult.ToolMessage.Content
+
+	// 把动作执行结果作为工具结果写回历史。
+	resultJSON, err := json.Marshal(actionResult)
+	if err != nil {
+		return messages, fmt.Errorf("序列化动作结果失败：%w", err)
+	}
+	toolContent := string(resultJSON)
 	messages = append(messages, llm.Message{
-		Role:       actionResult.ToolMessage.Role,
-		Name:       actionResult.ToolMessage.Name,
-		ToolCallID: actionResult.ToolMessage.ToolCallID,
+		Role:       "tool",
+		Name:       toolName,
+		ToolCallID: callID,
 		Content:    &toolContent,
 	})
 
 	// 动作完成后请求模型，让模型根据真实工具结果生成最终说明。
-	req := llm.ChatRequest{Messages: messages, Tools: tools}
+	req := llm.ChatRequest{Messages: messages, Tools: toolDefs}
 	resp, err := client.Chat(ctx, req)
 	if err != nil {
 		return messages, err
@@ -973,7 +1002,7 @@ func appendToolErrorOrRetry(
 
 	// 达到最大重试次数后，把停止重试要求写入工具结果。
 	if toolRetries[toolName] >= maxToolRetries {
-		errorContent, marshalErr := tool.MarshalToolErrorMessage(toolCallID, toolName, fmt.Errorf("工具连续失败，已达到最大重试次数 %d；请停止重试并转人工或提示稍后再试：%w", maxToolRetries, err))
+		errorContent, marshalErr := tool.MarshalErrorMessage(toolName, fmt.Errorf("工具连续失败，已达到最大重试次数 %d；请停止重试并转人工或提示稍后再试：%w", maxToolRetries, err))
 		if marshalErr != nil {
 			return marshalErr
 		}
@@ -990,7 +1019,7 @@ func appendToolErrorOrRetry(
 	toolRetries[toolName]++
 	fmt.Printf("Reflexion 重试记录：tool=%s attempt=%d error=%s\n", toolName, toolRetries[toolName], err)
 
-	errorContent, marshalErr := tool.MarshalToolErrorMessage(toolCallID, toolName, err)
+	errorContent, marshalErr := tool.MarshalErrorMessage(toolName, err)
 	if marshalErr != nil {
 		return marshalErr
 	}
@@ -1001,28 +1030,6 @@ func appendToolErrorOrRetry(
 		Content:    &errorContent,
 	})
 	return nil
-}
-
-// convertToolCalls 把 tool 包内部的工具调用结构转换成 LLM 客户端结构。
-func convertToolCalls(items []tool.ToolCallLike) []llm.ToolCall {
-	// 没有工具调用时返回 nil，避免生成空数组字段。
-	if len(items) == 0 {
-		return nil
-	}
-
-	// 按原顺序转换，保证 tool_call_id 与后续 tool 消息配对。
-	result := make([]llm.ToolCall, 0, len(items))
-	for _, item := range items {
-		result = append(result, llm.ToolCall{
-			ID:   item.ID,
-			Type: item.Type,
-			Function: llm.ToolCallFunction{
-				Name:      item.Name,
-				Arguments: item.Arguments,
-			},
-		})
-	}
-	return result
 }
 
 // buildAgentRAGContext 检索与用户问题相关的知识库片段，并组装成 system 消息。
@@ -1204,6 +1211,14 @@ func runToolSchemaDemo() error {
 	})
 
 	day3Content := "我想查询订单信息，订单号是 S0123，退款金额是 5 元，退款原因是商品有瑕疵。"
+
+	orderSvc := service.NewOrderService()
+	refundSvc := service.NewRefundService(db.NewDefaultRefundRepository(), orderSvc)
+	registry, err := tools.NewDefaultRegistry(orderSvc, refundSvc)
+	if err != nil {
+		return err
+	}
+
 	msg := llm.ChatRequest{
 		Messages: []llm.Message{
 			{
@@ -1211,11 +1226,11 @@ func runToolSchemaDemo() error {
 				Content: &day3Content,
 			},
 		},
-		Tools: tool.Definitions(),
+		Tools: registry.Definitions(),
 	}
 	resp, err := client.Chat(context.Background(), msg)
-	tool.DD("请求体：", msg)
-	tool.DD("大模型返回：", resp)
+	utils.DD("请求体：", msg)
+	utils.DD("大模型返回：", resp)
 	if err != nil {
 		return err
 	}
@@ -1242,25 +1257,13 @@ func runToolSchemaDemo() error {
 		fmt.Printf("  tool_name: %s\n", call.Function.Name)
 		fmt.Printf("  原始 arguments: %s\n", call.Function.Arguments)
 
-		parsed, parseErr := tool.ParseToolCall(call.ID, call.Function.Name, call.Function.Arguments)
-		if parseErr != nil {
-			fmt.Println("  解析/校验失败：", parseErr)
+		// 只校验工具是否已注册，不在这里执行，避免演示阶段产生真实退款。
+		registered, ok := registry.Get(call.Function.Name)
+		if !ok {
+			fmt.Printf("  未知工具：%s\n", call.Function.Name)
 			continue
 		}
-
-		fmt.Println("  解析结果：")
-		tool.PrintJSON(parsed)
-
-		switch parsed.ToolName {
-		case "queryOrder":
-			fmt.Printf("  校验通过：准备查询订单 %s\n", parsed.QueryOrder.OrderID)
-		case "applyRefund":
-			fmt.Printf("  校验通过：准备退款，订单号=%s，金额=%.2f，原因=%s\n",
-				parsed.ApplyRefund.OrderID,
-				parsed.ApplyRefund.Amount,
-				parsed.ApplyRefund.Reason,
-			)
-		}
+		fmt.Printf("  已注册工具：%s\n", registered.Name())
 	}
 
 	return nil

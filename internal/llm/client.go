@@ -80,11 +80,9 @@ func NewClient(opt Options) *Client {
 }
 
 // ChatRequest 是一次带工具定义的对话请求。
-// Tools 用 any，是为了直接传入 []tool.Tool。
-// Go 不允许把 []tool.Tool 当成 []any 使用，所以这里不能写成 []any。
 type ChatRequest struct {
 	Messages []Message
-	Tools    []tool.Tool
+	Tools    []tool.Definition
 }
 
 // ChatResponse 只保留当前学习阶段需要的字段。
