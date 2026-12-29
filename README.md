@@ -169,11 +169,11 @@ go run .\cmd\agent\main.go
 
 - [x] Day 1：Go 最小程序调用 DeepSeek，跑通模型对话。
 - [x] Day 2：编写 `queryOrder` 和 `applyRefund` 本地 Mock 工具。
-- [ ] Day 3：定义 Tool Schema，把工具说明随 `tools` 字段发给 DeepSeek。
-- [ ] Day 4：解析模型返回的 Tool Call，并做参数校验。
-- [ ] Day 5：实现 Agent 循环，把工具结果回传模型并继续请求。
-- [ ] Day 6：增加最大步数、超时和 panic recover。
-- [ ] Day 7：完成第一周复盘和电商售后场景说明。
+- [x] Day 3：定义 Tool Schema，把工具说明随 `tools` 字段发给 DeepSeek。
+- [x] Day 4：解析模型返回的 Tool Call，并做参数校验。
+- [x] Day 5：实现 Agent 循环，把工具结果回传模型并继续请求。
+- [x] Day 6：增加最大步数、超时和 panic recover。
+- [ ] Day 7：完成第一周复盘和电商售后场景说明（复盘文档待补）。
 
 ## 核心概念
 
