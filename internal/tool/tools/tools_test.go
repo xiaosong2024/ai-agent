@@ -21,7 +21,7 @@ func newTestRegistry(t *testing.T) (*tool.Registry, *service.RefundService) {
 	orderSvc := service.NewOrderService()
 	refundSvc := service.NewRefundService(db.NewRefundRepository(path), orderSvc)
 
-	registry, err := NewDefaultRegistry(orderSvc, refundSvc)
+	registry, err := NewDefaultRegistry(orderSvc, refundSvc, nil)
 	if err != nil {
 		t.Fatalf("注册工具失败：%v", err)
 	}

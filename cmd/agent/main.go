@@ -21,18 +21,10 @@ import (
 	"ai-agent/internal/llm"
 	"ai-agent/internal/rag"
 	"ai-agent/internal/service"
+	"ai-agent/internal/session"
 	"ai-agent/internal/tool"
 	"ai-agent/internal/tool/tools"
 	"ai-agent/internal/utils"
-)
-
-const (
-	// agentRAGTopK 是默认 Agent 闭环中注入的知识片段数量。
-	agentRAGTopK = 4
-
-	// agentRAGMaxChars 限制每个知识片段注入到 Prompt 中的最大字符数，
-	// 避免单个超长 chunk 挤占模型上下文。
-	agentRAGMaxChars = 1200
 )
 
 const (
@@ -78,9 +70,13 @@ type AgentResult struct {
 //   - search：生成问题向量并检索 Top-K chunk；
 //   - help/-h/--help：输出用法。
 func main() {
+	// -user/--user 是交互模式的启动参数，不是子命令；先放行到下面的交互逻辑，
+	// 否则会被当成未知命令直接退出。
+	isUserFlag := len(os.Args) > 1 && (os.Args[1] == "-user" || os.Args[1] == "--user")
+
 	// 有子命令时进入第二周 RAG 工具入口；没有参数时保留第一周 Agent 闭环演示。
 	// 这样可以在同一个 cmd/agent 入口中同时兼容学习阶段演示和知识库切块命令。
-	if len(os.Args) > 1 {
+	if len(os.Args) > 1 && !isUserFlag {
 		switch os.Args[1] {
 		case "chunk":
 			// chunk：扫描 knowledge/，本地切块并写入 chunks.json，不调用 Embedding。
@@ -150,7 +146,7 @@ func main() {
 // 这里只列出当前已经实现的命令，避免把尚未实现的 Embedding/RAG 命令写成可用功能。
 func printUsage() {
 	fmt.Println("用法：")
-	fmt.Println("  go run ./cmd/agent                 运行带 RAG 上下文的 Agent 闭环")
+	fmt.Println("  go run ./cmd/agent -user 小明       以指定用户名启动 Agent 闭环（必填，会读取该用户的历史会话）")
 	fmt.Println("  go run ./cmd/agent chunk           扫描 knowledge/ 并生成本地 chunks.json")
 	fmt.Println("  go run ./cmd/agent embed           读取 chunks.json 并生成 chunks.embeddings.json")
 	fmt.Println("  go run ./cmd/agent check           读取并统计 knowledge/.cache/chunks.json")
@@ -608,6 +604,35 @@ func runMockToolsDemo() error {
 	return nil
 }
 
+// resolveUserID 解析本次启动使用的用户名。
+//
+// 用户名必须显式指定：会话历史按用户名存放，没有用户名就不知道读谁的记录，
+// 系统无法服务，因此这里直接返回错误，而不是退回某个默认用户。
+// 当前阶段不做身份核对：用户名只用于区分历史文件里的不同人，程序直接采信。
+func resolveUserID() (string, error) {
+	for i := 1; i < len(os.Args); i++ {
+		if os.Args[i] != "-user" && os.Args[i] != "--user" {
+			continue
+		}
+		if i+1 >= len(os.Args) {
+			return "", fmt.Errorf("-user 后面需要填写用户名，例如：go run ./cmd/agent -user 小明")
+		}
+		return session.NormalizeUserID(os.Args[i+1])
+	}
+
+	return "", fmt.Errorf("必须指定用户名，否则无法确定读取谁的会话历史；请使用 -user 参数启动，例如：go run ./cmd/agent -user 小明")
+}
+
+// saveSession 在每轮对话结束后把历史落盘。
+//
+// 写失败只提示、不中断对话：历史没存上不该影响这一轮已经给出的回答，
+// 用户下一句话仍然可以继续问。
+func saveSession(store *session.Store, sess *session.Session) {
+	if err := store.Save(sess); err != nil {
+		fmt.Println("保存会话历史失败：", err)
+	}
+}
+
 // runInteractiveAgent 启动常驻命令行交互。
 //
 // 外层循环负责持续读取用户输入；每处理完一条消息，模型返回 stop 后只结束当前轮，
@@ -629,7 +654,12 @@ func runInteractiveAgent() error {
 	refundSvc := service.NewRefundService(db.NewDefaultRefundRepository(), orderSvc)
 
 	// 工具注册表：所有可被模型调用的工具都在 tools 包里统一装配。
-	registry, err := tools.NewDefaultRegistry(orderSvc, refundSvc)
+	// 知识库检索器在启动时只构造一次；构造失败表示知识库未启用，不阻断其余工具。
+	retriever, retrieverErr := buildKnowledgeRetriever(cfg)
+	if retrieverErr != nil {
+		fmt.Println("知识库未启用（订单与退款工具不受影响）：", retrieverErr)
+	}
+	registry, err := tools.NewDefaultRegistry(orderSvc, refundSvc, retriever)
 	if err != nil {
 		return err
 	}
@@ -637,8 +667,19 @@ func runInteractiveAgent() error {
 	// 结构化按钮动作处理器，负责确认/取消退款。
 	actionHandler := agent.NewActionHandler(refundSvc)
 
-	// 对话历史放在外层，保证多轮上下文不会在每轮结束后丢失。
-	messages := []llm.Message{}
+	// 会话历史按用户名落盘，重启后可以接着上一段对话继续聊。
+	// 当前阶段不做身份核对：用户名由用户自报，程序直接采信。
+	store, storeErr := session.NewStore(session.DefaultStorePath)
+	if storeErr != nil {
+		return storeErr
+	}
+	userID, userErr := resolveUserID()
+	if userErr != nil {
+		return userErr
+	}
+	sess := store.Get(userID)
+	fmt.Printf("当前用户：%s｜已恢复 %d 条历史消息\n", sess.UserID, sess.Len())
+
 	toolDefs := registry.Definitions() // 工具定义
 
 	// 命令行输入扫描器。Windows 终端输入中文时使用默认编码，bufio 按行读取即可。
@@ -688,22 +729,22 @@ func runInteractiveAgent() error {
 		if isAction {
 			// 结构化动作直接进入程序校验和工具执行链路。
 			// 程序根据用户的结构化输入，执行动作，并将结果传给模型，然后让模型给出返回
-			updatedMessages, turnErr := runActionTurn(ctx, client, messages, toolDefs, actionHandler, actionInput)
+			turnErr := runActionTurn(ctx, client, sess, toolDefs, actionHandler, actionInput)
 			cancel()
-			messages = updatedMessages
 			if turnErr != nil {
 				fmt.Println("动作处理失败：", turnErr)
 			}
+			saveSession(store, sess)
 			continue
 		}
 
-		// 普通文本进入模型链路。RAG 只在当前轮检索，避免把旧知识无限重复注入。
-		updatedMessages, turnErr := runTextTurn(ctx, client, cfg, messages, toolDefs, registry, rawInput)
+		// 普通文本进入模型链路。知识库检索已改为工具，由模型在需要时自行调用。
+		turnErr := runTextTurn(ctx, client, sess, toolDefs, registry, rawInput)
 		cancel()
-		messages = updatedMessages
 		if turnErr != nil {
 			fmt.Println("本轮处理失败：", turnErr)
 		}
+		saveSession(store, sess)
 	}
 }
 
@@ -750,47 +791,41 @@ func parseCLIPlayerAction(raw string) (agent.UserInput, bool, error) {
 
 // runTextTurn 处理一条普通文本消息。
 //
-// 它会追加用户消息、按需检索 RAG、循环调用模型和工具，直到模型给出最终回答。
-// 函数返回后，外层 CLI 继续等待下一条输入。
+// 它会追加用户消息、循环调用模型和工具，直到模型给出最终回答。
+// 知识库不再预先检索：模型需要时自己调用 searchKnowledgeBase，
+// 检索结果作为 tool 消息进入历史，后续轮次都能看到查过什么。
 func runTextTurn(
 	ctx context.Context,
 	client *llm.Client,
-	cfg *config.Config,
-	messages []llm.Message,
+	sess *session.Session,
 	toolDefs []tool.Definition,
 	registry *tool.Registry,
 	userContent string,
-) ([]llm.Message, error) {
+) error {
 	// 普通文本先追加到历史，模型才能看到完整上下文。
-	messages = append(messages, llm.Message{
+	sess.Append(llm.Message{
 		Role:    "user",
 		Content: &userContent,
 	})
-
-	// 每轮重新检索 RAG。检索失败时降级为纯工具调用，不阻断对话。
-	ragMessage, ragResults, ragErr := buildAgentRAGContext(ctx, cfg, userContent)
-	if ragErr != nil {
-		fmt.Printf("RAG 检索未启用，降级为纯工具调用：%v\n", ragErr)
-	} else {
-		fmt.Println("========== RAG 知识检索 ==========")
-		fmt.Printf("命中 %d 条知识片段：\n", len(ragResults))
-		for i, result := range ragResults {
-			fmt.Printf("[%d] 相似度：%.6f，来源：%s，章节：%s\n", i+1, result.Score, result.SourceFile, result.Section)
-		}
-	}
 
 	// toolRetries 按工具名记录连续失败次数。
 	// 模型修正参数后会生成新的 tool_call_id 和 arguments，因此不能按原始参数指纹统计。
 	toolRetries := make(map[string]int)
 
+	// 本轮引用池：只保留最近一次知识库检索的结果，供最终回答回填来源。
+	// 模型通常是拿到检索结果后立即作答，以最后一次检索为准即可。
+	var lastChunks []tools.KnowledgeChunk
+
+	// 每轮固定的系统提示，不携带任何检索内容。
+	systemMessage := buildAgentSystemMessage()
+
 	// 最多执行 maxAgentRounds 轮模型请求，防止模型持续调用工具造成死循环。
 	for round := 1; round <= maxAgentRounds; round++ {
-		// 组装当前请求。RAG 只在本轮临时放在最前面，不写入持久历史，
-		// 避免下一轮重复注入相同知识。
-		requestMessages := messages
-		if ragErr == nil {
-			requestMessages = append([]llm.Message{ragMessage}, messages...)
-		}
+		// 组装当前请求。历史按上限裁剪后再送出，避免上下文无限增长。
+		requestMessages := append(
+			[]llm.Message{systemMessage},
+			sess.MessagesForModel(session.DefaultMaxMessages)...,
+		)
 		req := llm.ChatRequest{
 			Messages: requestMessages,
 			Tools:    toolDefs,
@@ -798,7 +833,7 @@ func runTextTurn(
 		// 调用模型。
 		resp, err := client.Chat(ctx, req)
 		if err != nil {
-			return messages, err
+			return err
 		}
 		fmt.Printf("\n========== Agent 第 %d 轮请求开始 ==========\n", round)
 		utils.DD(req, resp)
@@ -806,36 +841,39 @@ func runTextTurn(
 		// 没有工具调用时，模型已经给出当前轮最终回答。
 		// 这里只结束当前轮，不退出外层 CLI。
 		if len(resp.ToolCalls) == 0 {
-			return handleFinalAnswer(messages, resp.Content, ragResults)
+			return handleFinalAnswer(sess, resp.Content, lastChunks)
 		}
 		// 有工具调用时，执行工具并把结果写回历史。
-		messages, err = executeModelToolCalls(ctx, messages, resp, registry, toolRetries)
+		chunks, err := executeModelToolCalls(ctx, sess, resp, registry, toolRetries)
 		if err != nil {
-			return messages, err
+			return err
+		}
+		if len(chunks) > 0 {
+			lastChunks = chunks
 		}
 	}
-	return messages, fmt.Errorf("已达到最大 Agent 轮数 %d，仍未得到最终回答；请检查模型是否在反复调用同一工具，或工具结果是否缺少必要信息", maxAgentRounds)
+	return fmt.Errorf("已达到最大 Agent 轮数 %d，仍未得到最终回答；请检查模型是否在反复调用同一工具，或工具结果是否缺少必要信息", maxAgentRounds)
 }
 
 // handleFinalAnswer 处理模型返回的最终文本回答。
 // 它负责清洗回答、写入历史、生成引用、打印结果并输出结构化 JSON。
 func handleFinalAnswer(
-	messages []llm.Message,
+	sess *session.Session,
 	content string,
-	ragResults []rag.SearchResult,
-) ([]llm.Message, error) {
+	chunks []tools.KnowledgeChunk,
+) error {
 	answer := strings.TrimSpace(content)
 	if answer == "" {
 		answer = "（模型没有返回文本内容）"
 	}
 
 	// 把最终回答追加到历史，供下一轮对话使用。
-	messages = append(messages, llm.Message{
+	sess.Append(llm.Message{
 		Role:    "assistant",
 		Content: &answer,
 	})
 
-	citations := buildCitations(answer, ragResults)
+	citations := buildCitations(answer, chunks)
 	fmt.Println("\n=== 最终回答 ===")
 	fmt.Println(answer)
 	printCitations(citations)
@@ -844,29 +882,34 @@ func handleFinalAnswer(
 	result := AgentResult{Answer: answer, Citations: citations}
 	resultJSON, marshalErr := json.MarshalIndent(result, "", "  ")
 	if marshalErr != nil {
-		return messages, fmt.Errorf("序列化最终结果失败: %w", marshalErr)
+		return fmt.Errorf("序列化最终结果失败: %w", marshalErr)
 	}
 	fmt.Println("\n=== 结构化结果 ===")
 	fmt.Println(string(resultJSON))
-	return messages, nil
+	return nil
 }
 
 // executeModelToolCalls 执行模型本轮返回的全部工具调用。
 // 它负责写入 assistant.tool_calls，并为每个调用追加成功或失败的 tool 消息。
+//
+// 返回值是本轮内最后一批知识库检索结果，供最终回答回填引用来源；
+// 本轮没有调用知识库工具时返回空切片。
 func executeModelToolCalls(
 	ctx context.Context,
-	messages []llm.Message,
+	sess *session.Session,
 	resp *llm.ChatResponse,
 	registry *tool.Registry,
 	toolRetries map[string]int,
-) ([]llm.Message, error) {
+) ([]tools.KnowledgeChunk, error) {
 	// 先把 assistant 的 tool_calls 消息加入历史。
 	// 后续 tool 消息必须通过 tool_call_id 与它配对。
-	messages = append(messages, llm.Message{
+	sess.Append(llm.Message{
 		Role:      "assistant",
 		ToolCalls: resp.ToolCalls,
 		Reasoning: resp.Reasoning,
 	})
+
+	var knowledgeChunks []tools.KnowledgeChunk
 
 	// 逐个执行模型返回的工具调用。
 	for i, call := range resp.ToolCalls {
@@ -883,8 +926,8 @@ func executeModelToolCalls(
 		})
 		if toolErr != nil {
 			fmt.Println("工具执行失败：", toolErr)
-			if err := appendToolErrorOrRetry(ctx, &messages, toolRetries, call.ID, call.Function.Name, toolErr); err != nil {
-				return messages, err
+			if err := appendToolErrorOrRetry(ctx, sess, toolRetries, call.ID, call.Function.Name, toolErr); err != nil {
+				return nil, err
 			}
 			continue
 		}
@@ -894,9 +937,15 @@ func executeModelToolCalls(
 		fmt.Println("工具执行结果：")
 		fmt.Println(executeResult.Content)
 
+		// 知识库检索结果额外留一份，用于最终回答的引用映射。
+		// 工具返回的是 []tools.KnowledgeChunk，类型不符时忽略即可。
+		if chunks, ok := executeResult.Data.([]tools.KnowledgeChunk); ok {
+			knowledgeChunks = chunks
+		}
+
 		// 把工具结果追加到历史，下一轮模型可以继续推理。
 		toolContent := executeResult.Content
-		messages = append(messages, llm.Message{
+		sess.Append(llm.Message{
 			Role:       "tool",
 			Name:       executeResult.ToolName,
 			ToolCallID: executeResult.ToolCallID,
@@ -904,7 +953,7 @@ func executeModelToolCalls(
 		})
 	}
 
-	return messages, nil
+	return knowledgeChunks, nil
 }
 
 // runActionTurn 处理按钮、卡片或命令行模拟的结构化动作。
@@ -914,17 +963,17 @@ func executeModelToolCalls(
 func runActionTurn(
 	ctx context.Context,
 	client *llm.Client,
-	messages []llm.Message,
+	sess *session.Session,
 	toolDefs []tool.Definition,
 	handler *agent.ActionHandler,
 	input agent.UserInput,
-) ([]llm.Message, error) {
+) error {
 	// 结构化动作先由程序校验和执行，不经过模型意图识别。
 	actionResult, err := handler.Handle(ctx, input)
 	if err != nil {
 		// 协议校验失败时没有真实工具调用，不能伪造 tool 消息，只提示用户修正。
 		fmt.Println("动作校验失败：", err)
-		return messages, nil
+		return nil
 	}
 
 	// 把这次程序触发的动作补成一条标准工具调用消息，便于模型理解上下文。
@@ -935,10 +984,10 @@ func runActionTurn(
 	callID := fmt.Sprintf("action-%s-%d", toolName, time.Now().UnixNano())
 	argumentsJSON, err := json.Marshal(map[string]string{"application_id": input.ApplicationID})
 	if err != nil {
-		return messages, fmt.Errorf("序列化动作参数失败：%w", err)
+		return fmt.Errorf("序列化动作参数失败：%w", err)
 	}
 
-	messages = append(messages, llm.Message{
+	sess.Append(llm.Message{
 		Role: "assistant",
 		ToolCalls: []llm.ToolCall{{
 			ID:   callID,
@@ -953,10 +1002,10 @@ func runActionTurn(
 	// 把动作执行结果作为工具结果写回历史。
 	resultJSON, err := json.Marshal(actionResult)
 	if err != nil {
-		return messages, fmt.Errorf("序列化动作结果失败：%w", err)
+		return fmt.Errorf("序列化动作结果失败：%w", err)
 	}
 	toolContent := string(resultJSON)
-	messages = append(messages, llm.Message{
+	sess.Append(llm.Message{
 		Role:       "tool",
 		Name:       toolName,
 		ToolCallID: callID,
@@ -964,24 +1013,27 @@ func runActionTurn(
 	})
 
 	// 动作完成后请求模型，让模型根据真实工具结果生成最终说明。
-	req := llm.ChatRequest{Messages: messages, Tools: toolDefs}
+	req := llm.ChatRequest{
+		Messages: sess.MessagesForModel(session.DefaultMaxMessages),
+		Tools:    toolDefs,
+	}
 	resp, err := client.Chat(ctx, req)
 	if err != nil {
-		return messages, err
+		return err
 	}
 
 	answer := strings.TrimSpace(resp.Content)
 	if answer == "" {
 		answer = "动作已处理，但模型没有返回说明。"
 	}
-	messages = append(messages, llm.Message{
+	sess.Append(llm.Message{
 		Role:    "assistant",
 		Content: &answer,
 	})
 
 	fmt.Println("\n=== 动作处理结果 ===")
 	fmt.Println(answer)
-	return messages, nil
+	return nil
 }
 
 // appendToolErrorOrRetry 把工具解析或执行错误追加到消息历史。
@@ -989,7 +1041,7 @@ func runActionTurn(
 // 未达到重试上限时，模型可以根据错误修正参数；达到上限时，错误消息会明确要求停止重试。
 func appendToolErrorOrRetry(
 	ctx context.Context,
-	messages *[]llm.Message,
+	sess *session.Session,
 	toolRetries map[string]int,
 	toolCallID string,
 	toolName string,
@@ -1006,7 +1058,7 @@ func appendToolErrorOrRetry(
 		if marshalErr != nil {
 			return marshalErr
 		}
-		*messages = append(*messages, llm.Message{
+		sess.Append(llm.Message{
 			Role:       "tool",
 			Name:       toolName,
 			ToolCallID: toolCallID,
@@ -1023,7 +1075,7 @@ func appendToolErrorOrRetry(
 	if marshalErr != nil {
 		return marshalErr
 	}
-	*messages = append(*messages, llm.Message{
+	sess.Append(llm.Message{
 		Role:       "tool",
 		Name:       toolName,
 		ToolCallID: toolCallID,
@@ -1032,24 +1084,20 @@ func appendToolErrorOrRetry(
 	return nil
 }
 
-// buildAgentRAGContext 检索与用户问题相关的知识库片段，并组装成 system 消息。
+// buildKnowledgeRetriever 构造知识库检索器，启动时调用一次。
 //
-// RAG 只负责提供规则、流程和背景信息，不替代实时订单查询或退款工具。
-// 检索失败时由调用方降级为纯工具调用，不阻断 Agent 循环。
-func buildAgentRAGContext(ctx context.Context, cfg *config.Config, query string) (llm.Message, []rag.SearchResult, error) {
-	// 配置为空时无法创建 Embedding 客户端。
+// 返回错误表示知识库不可用（Embedding 未配置或本地缓存缺失），
+// 由调用方决定是否跳过知识工具，不影响订单与退款工具。
+func buildKnowledgeRetriever(cfg *config.Config) (*rag.Retriever, error) {
 	if cfg == nil {
-		return llm.Message{}, nil, fmt.Errorf("配置为空")
+		return nil, fmt.Errorf("配置为空")
 	}
-
-	// Embedding 配置不完整时直接降级，由调用方决定是否继续纯工具调用。
 	if strings.TrimSpace(cfg.Embedding.APIKey) == "" ||
 		strings.TrimSpace(cfg.Embedding.BaseURL) == "" ||
 		strings.TrimSpace(cfg.Embedding.Model) == "" {
-		return llm.Message{}, nil, fmt.Errorf("embedding 配置不完整")
+		return nil, fmt.Errorf("embedding 配置不完整")
 	}
 
-	// 创建向量检索客户端，用于把用户问题转换成向量并检索本地知识。
 	embedder := llm.NewEmbeddingClient(llm.EmbeddingOptions{
 		APIKey:    cfg.Embedding.APIKey,
 		BaseURL:   cfg.Embedding.BaseURL,
@@ -1058,80 +1106,38 @@ func buildAgentRAGContext(ctx context.Context, cfg *config.Config, query string)
 		BatchSize: cfg.Embedding.BatchSize,
 		Timeout:   60 * time.Second,
 	})
+	return rag.NewRetriever(rag.DefaultChunkOutPath, rag.DefaultEmbeddingOutPath, embedder)
+}
 
-	// 加载切块文件和向量缓存，构造检索器。
-	retriever, err := rag.NewRetriever(rag.DefaultChunkOutPath, rag.DefaultEmbeddingOutPath, embedder)
-	if err != nil {
-		return llm.Message{}, nil, err
-	}
-
-	// 检索 TopK 知识片段；检索失败时返回错误，由上层降级处理。
-	results, err := retriever.Search(ctx, query, agentRAGTopK)
-	if err != nil {
-		return llm.Message{}, nil, err
-	}
-	if len(results) == 0 {
-		return llm.Message{}, nil, fmt.Errorf("没有命中可用知识片段")
-	}
-
-	// 把检索结果和使用规则拼成 system 消息，避免模型把知识库当成实时业务数据。
+// buildAgentSystemMessage 组装每轮固定的系统提示。
+//
+// 知识库检索改为工具之后，这里只交代角色、能力边界和引用规则，
+// 不再预先塞入任何检索内容；模型需要时自己调用工具。
+func buildAgentSystemMessage() llm.Message {
 	var builder strings.Builder
-	builder.WriteString("你是肯德基门店客服助手。以下是从本地知识库检索到的参考内容。\n")
+	builder.WriteString("你是企业客服智能体，负责解答售后政策与办理业务流程。\n")
+	builder.WriteString("可用能力：\n")
+	builder.WriteString("1. searchKnowledgeBase：企业知识库，提供政策、时效、金额规则、办理流程等稳定事实。凡涉及这类事实，必须先调用该工具检索，不得凭印象作答；本次对话已查过且话题未变的，不要重复检索。\n")
+	builder.WriteString("2. 订单与退款工具：订单状态、金额、退款单号等实时业务数据，一律以工具返回为准。\n")
 	builder.WriteString("使用规则：\n")
 	builder.WriteString("1. 知识库只提供规则、流程和背景信息，不能替代订单查询、退款申请等工具结果。\n")
-	builder.WriteString("2. 涉及订单状态、退款金额、退款单号等实时业务数据时，必须以工具返回结果为准。\n")
-	builder.WriteString("3. 如果知识库与工具结果冲突，不要自行编造；应说明冲突点，并优先使用工具返回的实时数据。\n")
-	builder.WriteString("4. 不要输出 chunk_id、向量相似度或原始 JSON，除非用户明确要求调试信息。\n")
-	builder.WriteString("5. 回答中使用知识库事实时，必须在对应事实句末尾标注编号，例如 [1]、[2]。\n")
-	builder.WriteString("6. 只能使用当前提供的编号；不要编造不存在的引用编号。\n")
-	builder.WriteString("7. 如果知识库没有足够信息，直接说明无法确认，不要猜测。\n\n")
-	builder.WriteString("知识库片段：\n")
-
-	// 逐条写入来源、章节、门店和正文；正文按字符数截断，避免超长上下文。
-	for i, result := range results {
-		builder.WriteString(fmt.Sprintf("\n[%d]\n", i+1))
-		if result.SourceTitle != "" {
-			builder.WriteString(fmt.Sprintf("标题：%s\n", result.SourceTitle))
-		}
-		if result.Section != "" {
-			builder.WriteString(fmt.Sprintf("章节：%s\n", result.Section))
-		}
-		if result.StoreID != "" {
-			builder.WriteString(fmt.Sprintf("门店：%s\n", result.StoreID))
-		}
-		builder.WriteString(fmt.Sprintf("来源：%s\n", result.SourceFile))
-		builder.WriteString("正文：\n")
-		builder.WriteString(truncateRAGText(result.Content, agentRAGMaxChars))
-	}
-
-	// 组装成 system 消息返回，同时把原始检索结果交给引用提取逻辑。
+	builder.WriteString("2. 如果知识库与工具结果冲突，不要自行编造；应说明冲突点，并优先使用工具返回的实时数据。\n")
+	builder.WriteString("3. 不要输出 chunk_id、向量相似度或原始 JSON，除非用户明确要求调试信息。\n")
+	builder.WriteString("4. 回答中使用知识库事实时，必须在对应事实句末尾标注该次检索结果里的编号，例如 [1]、[2]。\n")
+	builder.WriteString("5. 只能使用检索结果里真实存在的编号；不要编造不存在的引用编号。\n")
+	builder.WriteString("6. 如果知识库没有足够信息，直接说明无法确认，不要猜测。\n")
 	content := builder.String()
 	return llm.Message{
 		Role:    "system",
 		Content: &content,
-	}, results, nil
-}
-
-// truncateRAGText 按 rune 截断知识片段，避免按字节截断导致中文乱码。
-func truncateRAGText(text string, maxRunes int) string {
-	// 先去掉首尾空白，避免截断后保留大量无意义换行。
-	text = strings.TrimSpace(text)
-
-	// 按 rune 而不是 byte 截断，防止中文或 emoji 被切成乱码。
-	runes := []rune(text)
-	if len(runes) <= maxRunes {
-		return text
 	}
-
-	// 超长时保留前 maxRunes 个字符，并明确提示已截断。
-	return string(runes[:maxRunes]) + "\n……（内容过长，已截断）"
 }
 
-// buildCitations 从最终回答中提取引用编号，并映射回本次检索结果。
+// buildCitations 从最终回答中提取引用编号，并映射回最近一次知识库检索结果。
 //
 // 当前阶段只过滤不存在的编号并去重，不校验引用内容是否与原文一致。
-// 没有检索结果时返回空切片，避免把模型幻觉出的编号当成有效来源。
-func buildCitations(answer string, results []rag.SearchResult) []Citation {
+// 检索结果为空时返回空切片，避免把模型幻觉出的编号当成有效来源。
+func buildCitations(answer string, results []tools.KnowledgeChunk) []Citation {
 	// 没有检索结果或最终回答为空时，不生成引用。
 	if len(results) == 0 || strings.TrimSpace(answer) == "" {
 		return []Citation{}
@@ -1214,7 +1220,7 @@ func runToolSchemaDemo() error {
 
 	orderSvc := service.NewOrderService()
 	refundSvc := service.NewRefundService(db.NewDefaultRefundRepository(), orderSvc)
-	registry, err := tools.NewDefaultRegistry(orderSvc, refundSvc)
+	registry, err := tools.NewDefaultRegistry(orderSvc, refundSvc, nil)
 	if err != nil {
 		return err
 	}
