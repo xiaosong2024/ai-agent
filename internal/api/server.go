@@ -31,8 +31,8 @@ type Server struct {
 
 // chatRequestBody 是 POST /chat 的请求体。
 type chatRequestBody struct {
+	// SessionID 当前就是用户标识：一个用户一个会话。
 	SessionID string `json:"session_id"`
-	StoreID   string `json:"store_id"`
 	Message   string `json:"message"`
 }
 
@@ -81,7 +81,6 @@ func (s *Server) handleChat(c *gin.Context) {
 
 	result, err := s.svc.Chat(ctx, chat.Request{
 		SessionID: body.SessionID,
-		StoreID:   body.StoreID,
 		Message:   body.Message,
 	})
 	if err != nil {

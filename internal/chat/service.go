@@ -55,10 +55,9 @@ type ToolCallSummary struct {
 
 // Request 是一次对话请求。
 type Request struct {
-	// SessionID 是会话标识，同时也是会话历史的归属键。
+	// SessionID 既标识会话，也是会话历史的归属键。
+	// 当前最简版本一个用户只有一个会话，所以它就等于用户标识。
 	SessionID string `json:"session_id"`
-	// StoreID 预留给门店级数据绑定，当前阶段暂不参与检索过滤。
-	StoreID string `json:"store_id,omitempty"`
 	// Message 是用户这一轮说的话。
 	Message string `json:"message"`
 }
