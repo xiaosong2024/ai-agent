@@ -1,33 +1,57 @@
 // Package main 是程序入口。
 // 当前阶段：默认进入 Agent 循环，先注入 RAG 知识上下文，再由模型决定是否调用工具。
 // 需要复盘旧阶段时，可在 main 中切换入口。
+//
+// 这个入口同时承载两种角色：
+//   - 命令行交互（runInteractiveAgent）：直接用终端聊天；
+//   - 一次性子命令（chunk、embed、check、search）：维护知识库缓存。
 package main
 
 import (
+	// bufio 按行读取标准输入。
 	"bufio"
+	// context 给每一轮对话一个超时上限。
 	"context"
+	// encoding/json 序列化动作参数和结果。
 	"encoding/json"
+	// fmt 命令行输出与错误构造。
 	"fmt"
+	// os 读取命令行参数和标准输入。
 	"os"
+	// strconv 把字符串形式的数字参数转成 int。
 	"strconv"
+	// strings 处理用户输入和结果展示。
 	"strings"
+	// time 超时时长和生成工具调用 ID。
 	"time"
 
+	// agent 提供结构化动作处理器和输入结构。
 	"ai-agent/internal/agent"
+	// chat 提供对话服务，命令行和 HTTP 接口共用它。
 	"ai-agent/internal/chat"
+	// config 读取配置。
 	"ai-agent/internal/config"
+	// db 提供退款数据仓储。
 	"ai-agent/internal/db"
+	// llm 提供大模型客户端和消息结构。
 	"ai-agent/internal/llm"
+	// rag 提供切块、向量缓存和检索。
 	"ai-agent/internal/rag"
+	// service 提供订单和退款业务。
 	"ai-agent/internal/service"
+	// session 提供会话历史存取。
 	"ai-agent/internal/session"
+	// tool 提供工具定义结构。
 	"ai-agent/internal/tool"
+	// tools 提供默认工具集装配。
 	"ai-agent/internal/tool/tools"
+	// utils 提供调试打印。
 	"ai-agent/internal/utils"
 )
 
 const (
 	// agentTotalTimeout 限制整个 Agent 闭环的最长执行时间，包含多轮模型请求和本地工具执行。
+	// 取两分钟：正常一轮最多几十秒，留出余量同时避免无限挂起。
 	agentTotalTimeout = 2 * time.Minute
 )
 
@@ -57,6 +81,7 @@ func main() {
 				fmt.Println("本地切块失败：", err)
 				os.Exit(1)
 			}
+			// 子命令跑完直接返回，不能落到下面的交互循环里。
 			return
 		case "embed":
 			// embed：读取 chunks.json，调用 Embedding API，并把向量写入本地缓存。
@@ -69,6 +94,7 @@ func main() {
 			return
 		case "check":
 			// check：只读 chunks.json，统计总数、门店分布和来源文件分布。
+			// 纯本地统计，不消耗任何接口额度。
 			if err := runCheckCommand(os.Args[2:]); err != nil {
 				fmt.Println("读取切块文件失败：", err)
 				os.Exit(1)
@@ -76,6 +102,7 @@ func main() {
 			return
 		case "search":
 			// search：读取 chunks 和向量缓存，对问题生成向量并输出 Top-K 检索结果。
+			// 用来单独验证检索质量，不经过大模型。
 			if err := runSearchCommand(os.Args[2:]); err != nil {
 				fmt.Println("本地检索失败：", err)
 				os.Exit(1)
@@ -85,6 +112,7 @@ func main() {
 			printUsage()
 			return
 		default:
+			// 未知命令用退出码 2：和“运行失败”的 1 区分开，便于脚本判断。
 			fmt.Printf("未知命令：%s\n\n", os.Args[1])
 			printUsage()
 			os.Exit(2)
@@ -108,6 +136,7 @@ func main() {
 
 	// 默认进入常驻命令行交互：程序启动后持续等待用户输入，
 	// 模型返回 stop 只代表当前一轮结束，不退出整个程序。
+	// 这里打印错误但不退出非零码：交互模式下的错误已经就地提示过，再改退出码没有意义。
 	if err := runInteractiveAgent(); err != nil {
 		fmt.Println("交互式 Agent 启动失败：", err)
 	}
@@ -138,15 +167,18 @@ func runChunkCommand(args []string) error {
 	}
 
 	// 第二段：解析 chunk 子命令参数。每个 flag 后面必须跟一个值；当前参数较少，因此手写解析，便于学习。
+	// 手写解析的好处是能明确拒绝未知参数，不会像某些库那样静默忽略拼写错误。
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		switch arg {
 		case "-dir", "--dir":
 			// 覆盖知识库扫描目录。
+			// i+1 越界说明命令写成了 `chunk -dir`，必须提示而不是用空值继续。
 			if i+1 >= len(args) {
 				return fmt.Errorf("%s 缺少参数", arg)
 			}
 			opts.KnowledgeDir = args[i+1]
+			// 手动前进一步，跳过刚消费掉的值，否则它会被当作下一个 flag 再解析一遍。
 			i++
 		case "-out", "--out":
 			// 覆盖 chunks.json 的输出路径。
@@ -195,6 +227,7 @@ func runChunkCommand(args []string) error {
 	fmt.Printf("输出文件：%s\n", summary.OutputPath)
 	fmt.Printf("Markdown 文件数：%d\n", summary.TotalFiles)
 	fmt.Printf("Chunk 总数：%d\n", summary.TotalChunks)
+	// map 的遍历顺序是随机的，这里只是为了看分布，不要求稳定。
 	fmt.Println("按 store_id 统计：")
 	for storeID, count := range summary.StoreCounts {
 		fmt.Printf("  %s: %d\n", storeID, count)
@@ -206,6 +239,7 @@ func runChunkCommand(args []string) error {
 //
 // 它只负责“离线生成缓存”，不负责主服务检索。主服务后续启动时应读取 chunks.embeddings.json，
 // 而不是每次启动都重新调用 Embedding API。
+// 这也就是为什么改了知识库要手动重跑 embed，否则向量和正文会对不上。
 func runEmbedChunks(args []string) error {
 	// 第一段：设置默认输入、输出和配置路径。默认值与 chunk 阶段保持一致，命令行参数可临时覆盖。
 	chunkPath := rag.DefaultChunkOutPath
@@ -232,6 +266,7 @@ func runEmbedChunks(args []string) error {
 			i++
 		case "-config", "--config":
 			// 指定 JSON 配置文件。
+			// 用一个独立配置文件跑 embed，可以避免主服务的 Key 被误用。
 			if i+1 >= len(args) {
 				return fmt.Errorf("%s 缺少参数", arg)
 			}
@@ -249,6 +284,8 @@ func runEmbedChunks(args []string) error {
 	if err != nil {
 		return err
 	}
+	// 三项缺一不可：没有 Key 调不通，没有 BaseURL 不知道发哪，没有 Model 不知道用哪个模型。
+	// 这里把三项一起判断，错误信息里直接给出示例文件位置，省一次来回。
 	if cfg.Embedding.APIKey == "" || cfg.Embedding.BaseURL == "" || cfg.Embedding.Model == "" {
 		return fmt.Errorf("配置文件 embedding 段不完整，请参考 configs/config.example.json 填写 api_key、base_url、model")
 	}
@@ -258,6 +295,7 @@ func runEmbedChunks(args []string) error {
 	if err != nil {
 		return err
 	}
+	// 空切片文件属于异常状态，明确报错而不是“成功了但写了 0 条”。
 	if len(chunkFile.Chunks) == 0 {
 		return fmt.Errorf("chunks.json 中没有 chunk，无需生成向量：%s", chunkPath)
 	}
@@ -273,6 +311,7 @@ func runEmbedChunks(args []string) error {
 	// 这里的texts 是按照chunk大小得到的，包含所有文本content内容的东西
 
 	// 第六段：根据配置创建 OpenAI 兼容的 Embedding 客户端。
+	// BatchSize 控制每次请求带多少条文本，超时给 60 秒。
 	client := llm.NewEmbeddingClient(llm.EmbeddingOptions{
 		APIKey:    cfg.Embedding.APIKey,
 		BaseURL:   cfg.Embedding.BaseURL,
@@ -290,7 +329,9 @@ func runEmbedChunks(args []string) error {
 	fmt.Printf("Chunk 总数：%d\n", len(chunkFile.Chunks))
 
 	// 第八段：使用带超时的上下文调用 Embedding，避免网络异常时命令无限等待。
+	// 整体给 10 分钟：一百多个片段分几批，正常几十秒就够，留足余量。
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	// defer 保证函数返回时一定释放定时器，避免资源泄漏。
 	defer cancel()
 
 	vectors, err := client.Embed(ctx, texts)
@@ -308,6 +349,7 @@ func runEmbedChunks(args []string) error {
 	if err != nil {
 		return err
 	}
+	// 写入用临时文件加原子重命名，避免中途失败留下半截缓存。
 	if err := rag.WriteEmbeddingFile(outputPath, cfg.Embedding.Model, cfg.Embedding.Dimension, records); err != nil {
 		return err
 	}
@@ -320,9 +362,11 @@ func runEmbedChunks(args []string) error {
 }
 
 // runCheckCommand 只读取 chunks.json，不调用 Embedding API。
+// 用途是核对切块结果：一共多少段、门店分布如何、每个来源文件切出了几段。
 func runCheckCommand(args []string) error {
 	// 第一段：设置默认读取路径和门店过滤条件；-in 可临时检查其他 chunks.json。
 	path := rag.DefaultChunkOutPath
+	// 空字符串表示不按门店过滤，统计全部。
 	storeID := ""
 
 	// 第二段：解析 check 子命令参数。
@@ -361,6 +405,7 @@ func runCheckCommand(args []string) error {
 	fmt.Printf("文件：%s\n", path)
 	fmt.Printf("文件内 chunk 总数：%d\n", file.TotalChunks)
 	fmt.Printf("当前过滤后 chunk 数：%d\n", len(chunks))
+	// 只有真的传了过滤条件才回显，避免误以为一直在过滤。
 	if storeID != "" {
 		fmt.Printf("store_id 过滤：%s\n", storeID)
 	}
@@ -380,6 +425,7 @@ func runCheckCommand(args []string) error {
 	}
 
 	// 第七段：输出来源文件维度统计。
+	// 某个文件 0 段不会出现在 map 里，所以如果发现某份资料“没出现”，多半是没被扫到。
 	fmt.Println("按来源文件统计：")
 	for source, count := range sourceCounts {
 		fmt.Printf("  %s: %d\n", source, count)
@@ -399,6 +445,7 @@ func runSearchCommand(args []string) error {
 	topK := rag.DefaultTopK
 
 	// 第二段：解析 search 子命令参数。问题本身作为位置参数传入，例如 search "配送费怎么收？"。
+	// 用切片收集而不是只取一个参数，是为了支持用户把问题拆成多个词写。
 	queryParts := make([]string, 0, 1)
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
@@ -461,12 +508,14 @@ func runSearchCommand(args []string) error {
 		BatchSize: cfg.Embedding.BatchSize,
 		Timeout:   60 * time.Second,
 	})
+	// 这一步会把整份 chunks.json 和向量缓存读进内存，也会校验两者是否对得上。
 	retriever, err := rag.NewRetriever(chunkPath, embeddingPath, embedder)
 	if err != nil {
 		return err
 	}
 
 	// 第六段：使用带超时的上下文执行检索，避免 Embedding 网络异常时命令无限等待。
+	// 检索本身只算一次相似度，60 秒足够，主要时间花在请求查询向量上。
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	results, err := retriever.Search(ctx, query, topK)
@@ -479,15 +528,18 @@ func runSearchCommand(args []string) error {
 	fmt.Printf("问题：%s\n", query)
 	fmt.Printf("Top-K：%d\n", topK)
 	fmt.Printf("命中数量：%d\n", len(results))
+	// 一条都没命中时给出排查方向，而不是只打印个空列表。
 	if len(results) == 0 {
 		fmt.Println("没有命中可用 chunk，建议检查向量缓存、Embedding 维度或问题表述。")
 		return nil
 	}
 
+	// 逐条输出：相似度、chunk 标识、来源信息和正文预览。
 	for i, result := range results {
 		fmt.Printf("\n[%d] 相似度：%.6f\n", i+1, result.Score)
 		fmt.Printf("chunk_id：%s\n", result.ChunkID)
 		fmt.Printf("来源：%s\n", result.SourceFile)
+		// 标题、章节、门店都可能为空，为空就整行省略，输出更干净。
 		if result.SourceTitle != "" {
 			fmt.Printf("标题：%s\n", result.SourceTitle)
 		}
@@ -497,7 +549,9 @@ func runSearchCommand(args []string) error {
 		if result.StoreID != "" {
 			fmt.Printf("store_id：%s\n", result.StoreID)
 		}
+		// 正文里的换行会打乱终端排版，先压成单行。
 		preview := strings.ReplaceAll(result.Content, "\n", " ")
+		// 按 rune 截断到 240 字：中文按字节截会把字截成半个，显示成乱码。
 		if len([]rune(preview)) > 240 {
 			preview = string([]rune(preview)[:240]) + "..."
 		}
@@ -517,12 +571,15 @@ func runDay1ChatDemo() error {
 		return err
 	}
 
+	// 只带三个必需参数的最小客户端。
 	client := llm.NewClient(llm.Options{
 		APIKey:  cfg.DeepSeek.APIKey,
 		BaseURL: cfg.DeepSeek.BaseURL,
 		Model:   cfg.DeepSeek.Model,
 	})
 
+	// 内容先用变量接住，再取地址传给消息：Message 的 Content 是 *string，
+	// 这样才能区分“内容为空字符串”和“根本没这个字段”。
 	day1Content := "你好，用一句话介绍你自己。"
 	resp, err := client.Chat(context.Background(), llm.ChatRequest{
 		Messages: []llm.Message{
@@ -545,6 +602,7 @@ func runDay1ChatDemo() error {
 // 这里只调用 Mock 实现，不连接真实订单库，也不执行真实退款。
 // 它不经过大模型，适合先验证 QueryOrder 和 ApplyRefund 本身是否可用。
 func runMockToolsDemo() error {
+	// 订单服务是内存数据，S0123 是预置的样例订单。
 	orderSvc := service.NewOrderService()
 	order, err := orderSvc.GetByID("S0123")
 	if err != nil {
@@ -554,7 +612,9 @@ func runMockToolsDemo() error {
 	fmt.Println("查询订单结果：")
 	utils.PrintJSON(order)
 
+	// 退款服务用默认仓储，注意这会写到真实的本地数据文件里。
 	refundSvc := service.NewRefundService(db.NewDefaultRefundRepository(), orderSvc)
+	// 满额退 399，等于订单金额，验证边界。
 	app, err := refundSvc.CreateApplication(service.RefundRequest{
 		OrderID: "S0123",
 		Amount:  399.00,
@@ -564,6 +624,7 @@ func runMockToolsDemo() error {
 		return err
 	}
 
+	// 直接确认执行：这个演示跳过了人工确认环节，只用于本地验证。
 	refundResult, err := refundSvc.ConfirmAndExecute(app.ApplicationID)
 	if err != nil {
 		return err
@@ -581,13 +642,17 @@ func runMockToolsDemo() error {
 // 系统无法服务，因此这里直接返回错误，而不是退回某个默认用户。
 // 当前阶段不做身份核对：用户名只用于区分历史文件里的不同人，程序直接采信。
 func resolveUserID() (string, error) {
+	// 从下标 1 开始扫，跳过程序名本身。
 	for i := 1; i < len(os.Args); i++ {
+		// 只认 -user / --user 两种写法。
 		if os.Args[i] != "-user" && os.Args[i] != "--user" {
 			continue
 		}
+		// flag 在末尾说明用户忘了写名字。
 		if i+1 >= len(os.Args) {
 			return "", fmt.Errorf("-user 后面需要填写用户名，例如：go run ./cmd/agent -user 小明")
 		}
+		// 统一归一化，避免 “小明 ” 和 “小明” 被当成两个用户。
 		return session.NormalizeUserID(os.Args[i+1])
 	}
 
@@ -614,6 +679,7 @@ func runInteractiveAgent() error {
 	if err != nil {
 		return err
 	}
+	// llm.NewClient 返回的是指针，后续每轮复用它，避免重复建立连接池。
 	client := llm.NewClient(llm.Options{
 		APIKey:  cfg.DeepSeek.APIKey,
 		BaseURL: cfg.DeepSeek.BaseURL,
@@ -628,8 +694,10 @@ func runInteractiveAgent() error {
 	// 知识库检索器在启动时只构造一次；构造失败表示知识库未启用，不阻断其余工具。
 	retriever, retrieverErr := buildKnowledgeRetriever(cfg)
 	if retrieverErr != nil {
+		// 这里只提示不返回：没有知识库，订单和退款照样能用，属于降级而不是故障。
 		fmt.Println("知识库未启用（订单与退款工具不受影响）：", retrieverErr)
 	}
+	// 第三个参数为 nil 时，注册表内部会跳过知识工具。
 	registry, err := tools.NewDefaultRegistry(orderSvc, refundSvc, retriever)
 	if err != nil {
 		return err
@@ -648,6 +716,7 @@ func runInteractiveAgent() error {
 	if userErr != nil {
 		return userErr
 	}
+	// Get 在用户不存在时会新建一个空会话，所以首次使用也能直接聊。
 	sess := store.Get(userID)
 	fmt.Printf("当前用户：%s｜已恢复 %d 条历史消息\n", sess.UserID, sess.Len())
 
@@ -662,6 +731,7 @@ func runInteractiveAgent() error {
 
 	// 命令行输入扫描器。Windows 终端输入中文时使用默认编码，bufio 按行读取即可。
 	scanner := bufio.NewScanner(os.Stdin) // 创建一个**标准输入读取器**
+	// 默认单行上限只有 64KB，长文本会被截断并报错；这里把上限提到 1MB。
 	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 
 	fmt.Println("========== 售后 Agent 命令行模式 ==========")
@@ -693,6 +763,7 @@ func runInteractiveAgent() error {
 		}
 
 		// 每一轮使用独立超时，避免某一条请求长期挂起后整个 CLI 卡死。
+		// 注意下面每条分支都要 cancel，否则定时器会一直挂着到超时为止。
 		ctx, cancel := context.WithTimeout(context.Background(), agentTotalTimeout)
 
 		// 先判断是否为结构化动作命令。 /xx 开头的回复，识别为结构化动作，
@@ -708,10 +779,12 @@ func runInteractiveAgent() error {
 			// 结构化动作直接进入程序校验和工具执行链路。
 			// 程序根据用户的结构化输入，执行动作，并将结果传给模型，然后让模型给出返回
 			turnErr := runActionTurn(ctx, client, sess, toolDefs, actionHandler, actionInput)
+			// 先释放定时器再判断错误，保证不会漏掉任何退出路径。
 			cancel()
 			if turnErr != nil {
 				fmt.Println("动作处理失败：", turnErr)
 			}
+			// 动作改动了会话历史，无论成功都要落盘。
 			saveSession(store, sess)
 			continue
 		}
@@ -723,6 +796,7 @@ func runInteractiveAgent() error {
 			fmt.Println("本轮处理失败：", turnErr)
 			continue
 		}
+		// 服务只返回结果不打印，所以这里要显式输出回答正文，否则会出现“有来源没答案”。
 		fmt.Println("\n=== 最终回答 ===")
 		fmt.Println(result.Answer)
 		printCitations(result.Citations)
@@ -746,10 +820,12 @@ func parseCLIPlayerAction(raw string) (agent.UserInput, bool, error) {
 
 	// 按空白拆分命令和申请 ID。
 	parts := strings.Fields(raw)
+	// 理论上不会为空（至少有一个 "/"），但保持防御一致性。
 	if len(parts) == 0 {
 		return agent.UserInput{}, false, nil
 	}
 
+	// 命令部分不区分大小写，/Confirm 和 /confirm 等价。
 	command := strings.ToLower(parts[0])
 	switch command {
 	case "/confirm", "/cancel":
@@ -758,6 +834,7 @@ func parseCLIPlayerAction(raw string) (agent.UserInput, bool, error) {
 			return agent.UserInput{}, true, fmt.Errorf("%s 后需要填写 application_id，例如：%s RA-123456", command, command)
 		}
 
+		// 默认按确认处理，只有明确是 /cancel 才切换。
 		action := agent.ActionConfirmRefund
 		if command == "/cancel" {
 			action = agent.ActionCancelRefund
@@ -791,10 +868,12 @@ func runActionTurn(
 	}
 
 	// 把这次程序触发的动作补成一条标准工具调用消息，便于模型理解上下文。
+	// 这样历史里的记录和“模型自己调工具”长得一样，下一轮引用时不会出现断档。
 	toolName := "confirmRefund"
 	if input.Action == agent.ActionCancelRefund {
 		toolName = "cancelRefund"
 	}
+	// 用纳秒时间戳拼 call_id，保证同一进程内多条动作也不会撞。
 	callID := fmt.Sprintf("action-%s-%d", toolName, time.Now().UnixNano())
 	argumentsJSON, err := json.Marshal(map[string]string{"application_id": input.ApplicationID})
 	if err != nil {
@@ -818,6 +897,7 @@ func runActionTurn(
 	if err != nil {
 		return fmt.Errorf("序列化动作结果失败：%w", err)
 	}
+	// 取地址传给 Content，表示这条消息有内容（哪怕是空串）。
 	toolContent := string(resultJSON)
 	sess.Append(llm.Message{
 		Role:       "tool",
@@ -827,6 +907,7 @@ func runActionTurn(
 	})
 
 	// 动作完成后请求模型，让模型根据真实工具结果生成最终说明。
+	// 历史要按条数上限裁剪，否则长会话会顶到上下文长度限制。
 	req := llm.ChatRequest{
 		Messages: sess.MessagesForModel(session.DefaultMaxMessages),
 		Tools:    toolDefs,
@@ -836,10 +917,12 @@ func runActionTurn(
 		return err
 	}
 
+	// 模型偶尔不返回文本（比如还想继续调工具），这里给一个兜底文案。
 	answer := strings.TrimSpace(resp.Content)
 	if answer == "" {
 		answer = "动作已处理，但模型没有返回说明。"
 	}
+	// 把最终说明也写进历史，下一轮模型才知道自己刚说过什么。
 	sess.Append(llm.Message{
 		Role:    "assistant",
 		Content: &answer,
@@ -855,15 +938,19 @@ func runActionTurn(
 // 返回错误表示知识库不可用（Embedding 未配置或本地缓存缺失），
 // 由调用方决定是否跳过知识工具，不影响订单与退款工具。
 func buildKnowledgeRetriever(cfg *config.Config) (*rag.Retriever, error) {
+	// 配置为空说明上游没加载成功，直接拒绝，避免后面空指针。
 	if cfg == nil {
 		return nil, fmt.Errorf("配置为空")
 	}
+	// 三项配置缺一不可，缺了就不可能把问题转成向量。
 	if strings.TrimSpace(cfg.Embedding.APIKey) == "" ||
 		strings.TrimSpace(cfg.Embedding.BaseURL) == "" ||
 		strings.TrimSpace(cfg.Embedding.Model) == "" {
 		return nil, fmt.Errorf("embedding 配置不完整")
 	}
 
+	// 查询向量也用同一个客户端，和离线生成向量时保持模型一致。
+	// 模型或维度不一致，缓存里的向量和查询向量就不在同一个空间里，相似度会完全失真。
 	embedder := llm.NewEmbeddingClient(llm.EmbeddingOptions{
 		APIKey:    cfg.Embedding.APIKey,
 		BaseURL:   cfg.Embedding.BaseURL,
@@ -872,10 +959,12 @@ func buildKnowledgeRetriever(cfg *config.Config) (*rag.Retriever, error) {
 		BatchSize: cfg.Embedding.BatchSize,
 		Timeout:   60 * time.Second,
 	})
+	// 这里会把两个缓存文件读进内存，文件缺失或损坏都会返回错误。
 	return rag.NewRetriever(rag.DefaultChunkOutPath, rag.DefaultEmbeddingOutPath, embedder)
 }
 
 // printCitations 在终端展示模型实际引用的文档和章节。
+// 只打印能回填到来源的编号，模型编出来的编号不会出现在这里。
 func printCitations(citations []chat.Citation) {
 	// 没有有效引用时明确提示，避免用户误以为回答有来源支撑。
 	if len(citations) == 0 {
@@ -891,6 +980,7 @@ func printCitations(citations []chat.Citation) {
 		if section == "" {
 			section = "未提供章节"
 		}
+		// 编号就是知识库里的固定片段 ID，和模型回答里的 [n] 一一对应。
 		fmt.Printf("[%d] %s｜%s\n", citation.Index, citation.SourceFile, section)
 	}
 }
@@ -910,8 +1000,10 @@ func runToolSchemaDemo() error {
 		Model:   cfg.DeepSeek.Model,
 	})
 
+	// 这句里同时带了订单号、金额和原因，用来观察模型会不会把参数拆对。
 	day3Content := "我想查询订单信息，订单号是 S0123，退款金额是 5 元，退款原因是商品有瑕疵。"
 
+	// 这里装配真实工具集，但下面只校验是否注册，不真正执行。
 	orderSvc := service.NewOrderService()
 	refundSvc := service.NewRefundService(db.NewDefaultRefundRepository(), orderSvc)
 	registry, err := tools.NewDefaultRegistry(orderSvc, refundSvc, nil)
@@ -929,6 +1021,7 @@ func runToolSchemaDemo() error {
 		Tools: registry.Definitions(),
 	}
 	resp, err := client.Chat(context.Background(), msg)
+	// 调试打印放在错误判断之前，请求失败时也能看到实际发出去的内容。
 	utils.DD("请求体：", msg)
 	utils.DD("大模型返回：", resp)
 	if err != nil {
@@ -939,6 +1032,7 @@ func runToolSchemaDemo() error {
 	fmt.Println(resp.FinishReason)
 
 	fmt.Println("\n=== 模型最终文本 ===")
+	// 返回 tool_calls 时通常没有正文，这是正常的，不是出错。
 	if resp.Content == "" {
 		fmt.Println("（无最终文本，可能返回了工具调用）")
 	} else {
