@@ -15,6 +15,19 @@ const DefaultPath = "configs/config.json"
 type Config struct {
 	DeepSeek  DeepSeek  `json:"deepseek"`
 	Embedding Embedding `json:"embedding"`
+	Server    Server    `json:"server"`
+}
+
+// DefaultServerAddr 是 HTTP 服务未配置监听地址时的默认值。
+const DefaultServerAddr = ":8080"
+
+// Server 对应配置里的 server 字段。
+//
+// APIKey 是留给对外接口的鉴权密钥：调用方通过请求头带上它。
+// 当前阶段只读取不校验，按计划由后续的鉴权中间件接管。
+type Server struct {
+	Addr   string `json:"addr"`    // 监听地址，例如 :8080
+	APIKey string `json:"api_key"` // 对外接口鉴权密钥，预留
 }
 
 // DeepSeek 对应配置里的 deepseek 字段。
