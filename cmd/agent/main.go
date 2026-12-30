@@ -723,6 +723,8 @@ func runInteractiveAgent() error {
 			fmt.Println("本轮处理失败：", turnErr)
 			continue
 		}
+		fmt.Println("\n=== 最终回答 ===")
+		fmt.Println(result.Answer)
 		printCitations(result.Citations)
 	}
 }
