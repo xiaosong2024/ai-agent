@@ -21,10 +21,6 @@ type ExecuteResult struct {
 	ToolCallID string
 	ToolName   string
 	Content    string
-	// Data 是工具返回的原始值。
-	// Content 是给模型看的序列化文本，Data 留给调用方在需要结构化结果时直接用，
-	// 例如主流程要用检索结果回填引用来源，就不必再把 Content 反序列化一遍。
-	Data any
 }
 
 // Tool 是所有可被模型调用的工具必须实现的接口。

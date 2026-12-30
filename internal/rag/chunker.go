@@ -50,7 +50,13 @@ const (
 //   - ContentHash：chunk 正文的 SHA-256，用于判断内容是否变化；
 //   - Metadata：保留 Front Matter 和切块过程中产生的附加元数据。
 type Chunk struct {
-	ID          string            `json:"id"`
+	// ID 是片段在知识库里的全局编号，1 起、纯数字。
+	// 它是模型引用和回填来源用的那个号：切块完成、排序稳定后统一分配，
+	// 同一个片段只要知识库不变就永远是同一个编号。
+	ID int `json:"id"`
+	// Key 是片段的稳定字符串标识，由文档、文件序号和块序号组成。
+	// 编号会随知识库重排而变，Key 不会；向量缓存、排查日志都靠它关联。
+	Key         string            `json:"key"`
 	DocID       string            `json:"doc_id,omitempty"`
 	StoreID     string            `json:"store_id"`
 	SourceFile  string            `json:"source_file"`
@@ -172,6 +178,13 @@ func BuildChunks(opt ChunkOptions) (*ChunkSummary, error) {
 		}
 		return allChunks[i].ChunkIndex < allChunks[j].ChunkIndex
 	})
+
+	// 第五段之后：排序稳定后统一分配全局数字编号，1 起连续。
+	// 编号按排序后的位置发，知识库不变时同一个片段永远是同一个号，
+	// 模型引用和来源回填都用这个号，不再按会话临时编号。
+	for i := range allChunks {
+		allChunks[i].ID = i + 1
+	}
 
 	// 第六段：组装 chunks.json 顶层结构，除了 chunk 列表，还保存切块参数和统计信息。
 	out := ChunkFile{
@@ -316,12 +329,13 @@ func chunkMarkdownFile(path string, opt ChunkOptions, fileIndex int) ([]Chunk, e
 			// 6.4 计算正文哈希，后续可用于判断 chunk 内容是否变化。
 			contentHash := sha256Hex(piece)
 
-			// 6.5 生成全局唯一 chunk ID。ID 同时包含 doc、文件序号和 chunk 序号，避免不同文件同名 doc_id 时冲突。
-			id := fmt.Sprintf("%s-f%03d-c%04d", sanitizeID(docID), fileIndex+1, chunkIndex+1)
+			// 6.5 生成稳定字符串标识。Key 同时包含 doc、文件序号和 chunk 序号，避免不同文件同名 doc_id 时冲突。
+			// 数字编号 ID 不在这里定：它要等全部文件切完、排序稳定后统一分配。
+			key := fmt.Sprintf("%s-f%03d-c%04d", sanitizeID(docID), fileIndex+1, chunkIndex+1)
 
 			// 6.6 组装 chunk 结构体，保存正文、来源、门店、章节、序号和元数据。
 			chunks = append(chunks, Chunk{
-				ID:          id,
+				Key:         key,
 				DocID:       docID,
 				StoreID:     storeID,
 				SourceFile:  rel,

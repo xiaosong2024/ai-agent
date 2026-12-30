@@ -191,6 +191,8 @@ func BuildEmbeddingRecords(chunks []Chunk, vectors [][]float64, model string, di
 	}
 
 	// 第二段：按相同下标把 chunk 元数据和向量组装成缓存记录。
+	// ChunkID 存的是 chunk.Key（稳定字符串标识），不是数字编号：
+	// 编号会随知识库重排变化，向量缓存不能挂在会变的值上。
 	now := time.Now().UTC()
 	records := make([]EmbeddingRecord, 0, len(chunks))
 	for i, chunk := range chunks {
@@ -198,16 +200,16 @@ func BuildEmbeddingRecords(chunks []Chunk, vectors [][]float64, model string, di
 
 		// 校验当前向量非空，避免写入无效记录。
 		if len(vector) == 0 {
-			return nil, fmt.Errorf("第 %d 个 chunk 的向量为空: %s", i+1, chunk.ID)
+			return nil, fmt.Errorf("第 %d 个 chunk 的向量为空: %s", i+1, chunk.Key)
 		}
 		// 校验当前向量维度与期望维度一致。
 		if dimension > 0 && len(vector) != dimension {
-			return nil, fmt.Errorf("chunk %s 的向量维度 %d 与配置维度 %d 不一致", chunk.ID, len(vector), dimension)
+			return nil, fmt.Errorf("chunk %s 的向量维度 %d 与配置维度 %d 不一致", chunk.Key, len(vector), dimension)
 		}
 
 		// 只保存检索和溯源需要的元数据；chunk 正文不重复写入向量缓存，避免文件过大。
 		records = append(records, EmbeddingRecord{
-			ChunkID:     chunk.ID,
+			ChunkID:     chunk.Key,
 			DocID:       chunk.DocID,
 			StoreID:     chunk.StoreID,
 			SourceFile:  chunk.SourceFile,

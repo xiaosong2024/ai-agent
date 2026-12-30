@@ -27,6 +27,7 @@ const DefaultTopK = 5
 // 后续拼装 DeepSeek Prompt 时只需要使用这个结构，不必再次分别查两个文件。
 type SearchResult struct {
 	ChunkID     string  `json:"chunk_id"`
+	ChunkNo     int     `json:"no"`
 	Score       float64 `json:"score"`
 	Content     string  `json:"content"`
 	SourceFile  string  `json:"source_file"`
@@ -38,12 +39,13 @@ type SearchResult struct {
 
 // Retriever 保存本地 chunk 和向量缓存的内存索引。
 //
-// chunksByID 用于通过向量记录中的 chunk_id 回查正文；
+// chunksByKey 用于通过向量记录里的 chunk_id（即 chunk 的稳定 Key）回查正文；
+// 每个 chunk 自带数字 ID，检索结果直接把它交给模型当引用编号；
 // vectors 保存可直接参与相似度计算的向量记录。
 type Retriever struct {
-	chunksByID map[string]Chunk
-	vectors    []EmbeddingRecord
-	embedder   *llm.EmbeddingClient
+	chunksByKey map[string]Chunk
+	vectors     []EmbeddingRecord
+	embedder    *llm.EmbeddingClient
 }
 
 // NewRetriever 加载切块文件和向量缓存，并创建检索器。
@@ -60,20 +62,23 @@ func NewRetriever(chunkPath, embeddingPath string, embedder *llm.EmbeddingClient
 		embeddingPath = DefaultEmbeddingOutPath
 	}
 
-	// 第二段：读取 chunks.json，建立 chunk_id 到原始 chunk 的索引。
+	// 第二段：读取 chunks.json，建立 chunk Key 到原始 chunk 的索引。
 	chunkFile, err := LoadChunks(chunkPath)
 	if err != nil {
 		return nil, err
 	}
-	chunksByID := make(map[string]Chunk, len(chunkFile.Chunks))
+	chunksByKey := make(map[string]Chunk, len(chunkFile.Chunks))
 	for _, chunk := range chunkFile.Chunks {
-		if chunk.ID == "" {
-			return nil, fmt.Errorf("chunks.json 中存在缺少 id 的 chunk")
+		if chunk.Key == "" {
+			return nil, fmt.Errorf("chunks.json 中存在缺少 key 的 chunk，请重新运行 chunk 命令生成")
 		}
-		if _, exists := chunksByID[chunk.ID]; exists {
-			return nil, fmt.Errorf("chunks.json 中 chunk_id 重复: %s", chunk.ID)
+		if chunk.ID <= 0 {
+			return nil, fmt.Errorf("chunks.json 中存在缺少数字 id 的 chunk，请重新运行 chunk 命令生成")
 		}
-		chunksByID[chunk.ID] = chunk
+		if _, exists := chunksByKey[chunk.Key]; exists {
+			return nil, fmt.Errorf("chunks.json 中 chunk key 重复: %s", chunk.Key)
+		}
+		chunksByKey[chunk.Key] = chunk
 	}
 
 	// 第三段：读取向量缓存。缓存内部已经做过非空、重复和维度校验。
@@ -85,16 +90,16 @@ func NewRetriever(chunkPath, embeddingPath string, embedder *llm.EmbeddingClient
 	// 第四段：确认每条向量都能回查到原始 chunk，避免检索出无法提供正文的结果。
 	vectors := make([]EmbeddingRecord, 0, len(embeddingFile.Records))
 	for _, record := range embeddingFile.Records {
-		if _, ok := chunksByID[record.ChunkID]; !ok {
+		if _, ok := chunksByKey[record.ChunkID]; !ok {
 			return nil, fmt.Errorf("向量缓存中的 chunk_id 在 chunks.json 中不存在: %s", record.ChunkID)
 		}
 		vectors = append(vectors, record)
 	}
 
 	return &Retriever{
-		chunksByID: chunksByID,
-		vectors:    vectors,
-		embedder:   embedder,
+		chunksByKey: chunksByKey,
+		vectors:     vectors,
+		embedder:    embedder,
 	}, nil
 }
 
@@ -142,13 +147,14 @@ func (r *Retriever) Search(ctx context.Context, query string, topK int) ([]Searc
 			return nil, fmt.Errorf("计算 chunk %s 相似度失败: %w", record.ChunkID, err)
 		}
 
-		chunk, ok := r.chunksByID[record.ChunkID]
+		chunk, ok := r.chunksByKey[record.ChunkID]
 		if !ok {
 			return nil, fmt.Errorf("向量记录对应的 chunk 不存在: %s", record.ChunkID)
 		}
 
 		results = append(results, SearchResult{
-			ChunkID:     record.ChunkID,
+			ChunkID:     chunk.Key,
+			ChunkNo:     chunk.ID,
 			Score:       score,
 			Content:     chunk.Content,
 			SourceFile:  chunk.SourceFile,

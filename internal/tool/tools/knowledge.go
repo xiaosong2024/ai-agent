@@ -31,10 +31,10 @@ type SearchKnowledgeParams struct {
 
 // KnowledgeChunk 是一条送给模型的知识片段。
 //
-// 与 rag.SearchResult 的差别只有一处：带上从 1 开始的 Index，
-// 让模型在回答里能直接引用 [1]、[2]，主流程也按这个序号回填来源。
+// ID 是片段在知识库里的固定序号，也是模型唯一要引用的东西：
+// 正文前面直接带上 [ID]，模型总结时连同句子一起抄，回填按同一个 ID 找回来源。
 type KnowledgeChunk struct {
-	Index       int     `json:"index"`
+	ID          int     `json:"id"`
 	ChunkID     string  `json:"chunk_id"`
 	SourceFile  string  `json:"source_file"`
 	SourceTitle string  `json:"source_title,omitempty"`
@@ -53,7 +53,11 @@ func NewSearchKnowledgeTool(retriever *rag.Retriever) *SearchKnowledgeTool {
 	return &SearchKnowledgeTool{retriever: retriever}
 }
 
-func (t *SearchKnowledgeTool) Name() string { return "searchKnowledgeBase" }
+// KnowledgeToolName 是知识库检索工具的名称。
+// 主流程回填引用来源时也要用它从会话历史里认出检索结果。
+const KnowledgeToolName = "searchKnowledgeBase"
+
+func (t *SearchKnowledgeTool) Name() string { return KnowledgeToolName }
 
 func (t *SearchKnowledgeTool) Schema() tool.FunctionSpec {
 	return tool.FunctionSpec{
@@ -61,6 +65,8 @@ func (t *SearchKnowledgeTool) Schema() tool.FunctionSpec {
 		Description: "检索企业知识库，返回与问题最相关的政策、规则、流程片段。" +
 			"只要回答需要依赖售后政策、时效、金额规则、办理流程、费用标准这类稳定事实，就必须先调用本工具，不得凭印象作答。" +
 			"本次对话里已经查过、话题没有变化的，不要重复检索。" +
+			"返回的每条片段都带 id，并且正文开头已经写好 [id] 形式的引用标记；" +
+			"回答时直接照抄这个编号，它是片段在知识库里的固定编号，不是从 1 开始的顺序号，不要自己重新计数。" +
 			"实时业务数据（订单状态、退款单状态）不属于知识库，请改用业务工具。",
 		Parameters: tool.ParameterSchema{
 			Type: "object",
@@ -100,15 +106,18 @@ func (t *SearchKnowledgeTool) Execute(ctx context.Context, args json.RawMessage)
 	}
 
 	chunks := make([]KnowledgeChunk, 0, len(results))
-	for i, item := range results {
+	for _, item := range results {
+		body := truncateKnowledgeContent(item.Content)
 		chunks = append(chunks, KnowledgeChunk{
-			Index:       i + 1,
+			ID:          item.ChunkNo,
 			ChunkID:     item.ChunkID,
 			SourceFile:  item.SourceFile,
 			SourceTitle: item.SourceTitle,
 			Section:     item.Section,
 			Score:       item.Score,
-			Content:     truncateKnowledgeContent(item.Content),
+			// 编号直接写进正文：模型总结时是连着句子抄的，
+			// 比让它去读 id 字段可靠得多。
+			Content: fmt.Sprintf("[%d] %s", item.ChunkNo, body),
 		})
 	}
 	return chunks, nil

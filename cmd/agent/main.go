@@ -812,10 +812,6 @@ func runTextTurn(
 	// 模型修正参数后会生成新的 tool_call_id 和 arguments，因此不能按原始参数指纹统计。
 	toolRetries := make(map[string]int)
 
-	// 本轮引用池：只保留最近一次知识库检索的结果，供最终回答回填来源。
-	// 模型通常是拿到检索结果后立即作答，以最后一次检索为准即可。
-	var lastChunks []tools.KnowledgeChunk
-
 	// 每轮固定的系统提示，不携带任何检索内容。
 	systemMessage := buildAgentSystemMessage()
 
@@ -841,15 +837,11 @@ func runTextTurn(
 		// 没有工具调用时，模型已经给出当前轮最终回答。
 		// 这里只结束当前轮，不退出外层 CLI。
 		if len(resp.ToolCalls) == 0 {
-			return handleFinalAnswer(sess, resp.Content, lastChunks)
+			return handleFinalAnswer(sess, resp.Content)
 		}
 		// 有工具调用时，执行工具并把结果写回历史。
-		chunks, err := executeModelToolCalls(ctx, sess, resp, registry, toolRetries)
-		if err != nil {
+		if err := executeModelToolCalls(ctx, sess, resp, registry, toolRetries); err != nil {
 			return err
-		}
-		if len(chunks) > 0 {
-			lastChunks = chunks
 		}
 	}
 	return fmt.Errorf("已达到最大 Agent 轮数 %d，仍未得到最终回答；请检查模型是否在反复调用同一工具，或工具结果是否缺少必要信息", maxAgentRounds)
@@ -860,7 +852,6 @@ func runTextTurn(
 func handleFinalAnswer(
 	sess *session.Session,
 	content string,
-	chunks []tools.KnowledgeChunk,
 ) error {
 	answer := strings.TrimSpace(content)
 	if answer == "" {
@@ -873,7 +864,9 @@ func handleFinalAnswer(
 		Content: &answer,
 	})
 
-	citations := buildCitations(answer, chunks)
+	// 引用来源从整个会话历史里回填，而不是只看本轮检索：
+	// 模型复用了历史中的检索结果时，来源依然能对上。
+	citations := buildCitations(answer, buildCitationIndex(sess))
 	fmt.Println("\n=== 最终回答 ===")
 	fmt.Println(answer)
 	printCitations(citations)
@@ -891,16 +884,13 @@ func handleFinalAnswer(
 
 // executeModelToolCalls 执行模型本轮返回的全部工具调用。
 // 它负责写入 assistant.tool_calls，并为每个调用追加成功或失败的 tool 消息。
-//
-// 返回值是本轮内最后一批知识库检索结果，供最终回答回填引用来源；
-// 本轮没有调用知识库工具时返回空切片。
 func executeModelToolCalls(
 	ctx context.Context,
 	sess *session.Session,
 	resp *llm.ChatResponse,
 	registry *tool.Registry,
 	toolRetries map[string]int,
-) ([]tools.KnowledgeChunk, error) {
+) error {
 	// 先把 assistant 的 tool_calls 消息加入历史。
 	// 后续 tool 消息必须通过 tool_call_id 与它配对。
 	sess.Append(llm.Message{
@@ -908,8 +898,6 @@ func executeModelToolCalls(
 		ToolCalls: resp.ToolCalls,
 		Reasoning: resp.Reasoning,
 	})
-
-	var knowledgeChunks []tools.KnowledgeChunk
 
 	// 逐个执行模型返回的工具调用。
 	for i, call := range resp.ToolCalls {
@@ -927,7 +915,7 @@ func executeModelToolCalls(
 		if toolErr != nil {
 			fmt.Println("工具执行失败：", toolErr)
 			if err := appendToolErrorOrRetry(ctx, sess, toolRetries, call.ID, call.Function.Name, toolErr); err != nil {
-				return nil, err
+				return err
 			}
 			continue
 		}
@@ -937,13 +925,8 @@ func executeModelToolCalls(
 		fmt.Println("工具执行结果：")
 		fmt.Println(executeResult.Content)
 
-		// 知识库检索结果额外留一份，用于最终回答的引用映射。
-		// 工具返回的是 []tools.KnowledgeChunk，类型不符时忽略即可。
-		if chunks, ok := executeResult.Data.([]tools.KnowledgeChunk); ok {
-			knowledgeChunks = chunks
-		}
-
 		// 把工具结果追加到历史，下一轮模型可以继续推理。
+		// 知识库检索结果也在这里落进历史，最终回答的引用就靠它回填。
 		toolContent := executeResult.Content
 		sess.Append(llm.Message{
 			Role:       "tool",
@@ -953,7 +936,7 @@ func executeModelToolCalls(
 		})
 	}
 
-	return knowledgeChunks, nil
+	return nil
 }
 
 // runActionTurn 处理按钮、卡片或命令行模拟的结构化动作。
@@ -1115,7 +1098,7 @@ func buildKnowledgeRetriever(cfg *config.Config) (*rag.Retriever, error) {
 // 不再预先塞入任何检索内容；模型需要时自己调用工具。
 func buildAgentSystemMessage() llm.Message {
 	var builder strings.Builder
-	builder.WriteString("你是企业客服智能体，负责解答售后政策与办理业务流程。\n")
+	builder.WriteString("你是肯德基门店客服助手，负责解答售后政策与办理业务流程。\n")
 	builder.WriteString("可用能力：\n")
 	builder.WriteString("1. searchKnowledgeBase：企业知识库，提供政策、时效、金额规则、办理流程等稳定事实。凡涉及这类事实，必须先调用该工具检索，不得凭印象作答；本次对话已查过且话题未变的，不要重复检索。\n")
 	builder.WriteString("2. 订单与退款工具：订单状态、金额、退款单号等实时业务数据，一律以工具返回为准。\n")
@@ -1123,8 +1106,8 @@ func buildAgentSystemMessage() llm.Message {
 	builder.WriteString("1. 知识库只提供规则、流程和背景信息，不能替代订单查询、退款申请等工具结果。\n")
 	builder.WriteString("2. 如果知识库与工具结果冲突，不要自行编造；应说明冲突点，并优先使用工具返回的实时数据。\n")
 	builder.WriteString("3. 不要输出 chunk_id、向量相似度或原始 JSON，除非用户明确要求调试信息。\n")
-	builder.WriteString("4. 回答中使用知识库事实时，必须在对应事实句末尾标注该次检索结果里的编号，例如 [1]、[2]。\n")
-	builder.WriteString("5. 只能使用检索结果里真实存在的编号；不要编造不存在的引用编号。\n")
+	builder.WriteString("4. 回答中引用知识库事实时，必须照抄该片段正文开头的编号，例如片段正文以 [47] 开头就写 [47]。这个编号是片段在知识库里的固定 ID，不是从 1 开始的顺序号，禁止按结果顺序自己重新编号。\n")
+	builder.WriteString("5. 只能使用检索结果里真实出现过的编号；不要编造不存在的引用编号。\n")
 	builder.WriteString("6. 如果知识库没有足够信息，直接说明无法确认，不要猜测。\n")
 	content := builder.String()
 	return llm.Message{
@@ -1133,13 +1116,53 @@ func buildAgentSystemMessage() llm.Message {
 	}
 }
 
-// buildCitations 从最终回答中提取引用编号，并映射回最近一次知识库检索结果。
+// buildCitationIndex 从会话历史里汇总知识库检索结果，建立"编号 → 来源"的映射。
+//
+// 编号是片段在知识库里的固定数字 ID，跟会话无关：同一条片段永远是同一个号，
+// 不同批次的检索不会撞号，模型跨轮复用旧结论时引用的号依然能对上来源。
+// 仍然按出现顺序覆盖，只为兜住历史里可能出现的异常数据，正常情况不会触发。
+func buildCitationIndex(sess *session.Session) map[int]Citation {
+	index := make(map[int]Citation)
+	if sess == nil {
+		return index
+	}
+
+	for _, msg := range sess.Messages {
+		// 只关心知识库工具的返回；其他工具结果和对话消息都不参与引用。
+		if msg.Role != "tool" || msg.Name != tools.KnowledgeToolName {
+			continue
+		}
+		content := msg.MessageContent()
+		if strings.TrimSpace(content) == "" {
+			continue
+		}
+
+		// 工具结果本身就是序列化后的片段数组，直接解析即可。
+		var chunks []tools.KnowledgeChunk
+		if err := json.Unmarshal([]byte(content), &chunks); err != nil {
+			continue
+		}
+		for _, chunk := range chunks {
+			index[chunk.ID] = Citation{
+				Index:       chunk.ID,
+				ChunkID:     chunk.ChunkID,
+				SourceFile:  chunk.SourceFile,
+				SourceTitle: chunk.SourceTitle,
+				Section:     chunk.Section,
+				Score:       chunk.Score,
+			}
+		}
+	}
+	return index
+}
+
+// buildCitations 从最终回答中提取引用编号，并按索引映射回来源。
 //
 // 当前阶段只过滤不存在的编号并去重，不校验引用内容是否与原文一致。
-// 检索结果为空时返回空切片，避免把模型幻觉出的编号当成有效来源。
-func buildCitations(answer string, results []tools.KnowledgeChunk) []Citation {
-	// 没有检索结果或最终回答为空时，不生成引用。
-	if len(results) == 0 || strings.TrimSpace(answer) == "" {
+// 索引里查不到的编号直接丢弃，避免把模型幻觉出的编号当成有效来源。
+func buildCitations(answer string, index map[int]Citation) []Citation {
+	// 最终回答为空时不生成引用。
+	if strings.TrimSpace(answer) == "" {
 		return []Citation{}
 	}
 
@@ -1152,26 +1175,20 @@ func buildCitations(answer string, results []tools.KnowledgeChunk) []Citation {
 
 	for _, match := range matches {
 		// 把正则捕获到的编号转换成整数。
-		index, err := strconv.Atoi(match[1])
-		if err != nil || index < 1 || index > len(results) {
-			// 非法编号或超出检索结果范围的编号直接忽略。
+		number, err := strconv.Atoi(match[1])
+		if err != nil {
 			continue
 		}
-		if _, exists := seen[index]; exists {
+		// 历史里没有这个编号，说明是模型编的，直接忽略。
+		citation, ok := index[number]
+		if !ok {
 			continue
 		}
-		seen[index] = struct{}{}
-
-		// 编号从 1 开始，而切片下标从 0 开始，因此这里需要减 1。
-		result := results[index-1]
-		citations = append(citations, Citation{
-			Index:       index,
-			ChunkID:     result.ChunkID,
-			SourceFile:  result.SourceFile,
-			SourceTitle: result.SourceTitle,
-			Section:     result.Section,
-			Score:       result.Score,
-		})
+		if _, exists := seen[number]; exists {
+			continue
+		}
+		seen[number] = struct{}{}
+		citations = append(citations, citation)
 	}
 
 	// 按引用编号稳定排序，保证终端和结构化结果展示顺序一致。

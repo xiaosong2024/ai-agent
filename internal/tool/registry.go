@@ -86,7 +86,6 @@ func (r *Registry) Execute(ctx context.Context, call ToolCall) (result ExecuteRe
 		ToolCallID: call.ID,
 		ToolName:   call.Name,
 		Content:    content,
-		Data:       value,
 	}, nil
 }
 
